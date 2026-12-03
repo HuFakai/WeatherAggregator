@@ -1,9 +1,11 @@
-import requests
+import os
 import sys
 import time
-import random
+import requests
 
-BASE_URL = "http://127.0.0.1:8000"
+BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:18050")
+ADMIN_KEY = os.getenv("ADMIN_KEY", "")
+CLIENT_KEY = os.getenv("CLIENT_KEY", "")
 ADMIN_API = f"{BASE_URL}/api/v1/admin"
 WEATHER_API = f"{BASE_URL}/api/v1/weather"
 

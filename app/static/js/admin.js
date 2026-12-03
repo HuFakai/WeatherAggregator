@@ -1,586 +1,1564 @@
-document.addEventListener('DOMContentLoaded', () => {
-    // --- DOM Elements ---
-    const loginModal = document.getElementById('loginModal');
-    const appContainer = document.getElementById('appContainer');
-    const adminKeyInput = document.getElementById('adminKeyInput');
-    const loginBtn = document.getElementById('loginBtn');
-    const loginError = document.getElementById('loginError');
-    const logoutBtn = document.getElementById('logoutBtn');
+lucide.createIcons();
 
-    // Page Header
-    const pageTitle = document.getElementById('pageTitle');
-    const pageSubtitle = document.getElementById('pageSubtitle');
-    const currentTimeEl = document.getElementById('currentTime');
+// Realtime Clock (Asia/Shanghai)
+function updateClock() {
+    const now = new Date();
+    const timeStr = now.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+    const clockEl = document.getElementById('beijingTimeText');
+    if (clockEl) clockEl.textContent = timeStr + ' CST';
+}
+setInterval(updateClock, 1000);
+updateClock();
 
-    // Tabs
-    const navItems = document.querySelectorAll('.nav-item');
-    const tabSections = document.querySelectorAll('.tab-section');
+// Global State & Data Store
+const appState = {
+    clientKeys: [],
+    channels: [],
+    currentTab: 'overview',
+    activeInsightCity: '北京',
+    playRouteMode: 'path',
+    currentPlayCity: '上海'
+};
 
-    // Client Keys Elements
-    const clientKeyList = document.getElementById('clientKeyList');
-    const createKeyModal = document.getElementById('createKeyModal');
-    const submitCreateKey = document.getElementById('submitCreateKey');
-    const newKeyName = document.getElementById('newKeyName');
-
-    // Channel Elements
-    const channelList = document.getElementById('channelList');
-    const addChannelKeyModal = document.getElementById('addChannelKeyModal');
-    const submitAddChannelKey = document.getElementById('submitAddChannelKey');
-    const newChannelKey = document.getElementById('newChannelKey');
-    const newChannelLimit = document.getElementById('newChannelLimit');
-    const newChannelDesc = document.getElementById('newChannelDesc');
-
-    // Initialize Dashboard Time (统一北京时间)
-    function updateTime() {
-        const now = new Date();
-        currentTimeEl.textContent = now.toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' });
+// Multi-Source Weather Mock / Cache Database for Cross-Check Insights
+const weatherDatabase = {
+    '北京': {
+        code: '110000',
+        temp: '23°',
+        cond: '晴转多云 · 东南风 2级',
+        days: ['今天', '周日', '周一', '周二', '周三', '周四', '周五'],
+        hfTemps: [23, 25, 22, 19, 21, 24, 26],
+        bdTemps: [24, 24, 21, 20, 22, 25, 25],
+        ykTemps: [23, 26, 23, 19, 20, 23, 27],
+        table: [
+            { date: '今天 (09-19)', hf: '23° / 11° · 晴', bd: '24° / 12° · 多云', yk: '23° / 10° · 晴', diff: '一致 (差 1°C)', ok: true },
+            { date: '周日 (09-20)', hf: '25° / 13° · 多云', bd: '24° / 13° · 阴', yk: '26° / 12° · 多云', diff: '一致 (差 1°C)', ok: true },
+            { date: '周一 (09-21)', hf: '22° / 10° · 小雨', bd: '21° / 10° · 小雨', yk: '25° / 12° · 阴', diff: '温差分歧 4°C · 建议和风', ok: false },
+            { date: '周二 (09-22)', hf: '19° / 9° · 晴', bd: '20° / 8° · 晴', yk: '19° / 8° · 晴', diff: '高度一致', ok: true },
+            { date: '周三 (09-23)', hf: '21° / 11° · 多云', bd: '22° / 12° · 多云', yk: '20° / 10° · 多云', diff: '一致 (差 1°C)', ok: true },
+            { date: '周四 (09-24)', hf: '24° / 13° · 晴', bd: '25° / 14° · 晴', yk: '23° / 12° · 晴', diff: '一致 (差 1°C)', ok: true },
+            { date: '周五 (09-25)', hf: '26° / 15° · 多云', bd: '25° / 14° · 多云', yk: '27° / 16° · 阴', diff: '一致 (差 2°C)', ok: true }
+        ]
+    },
+    '上海': {
+        code: '310000',
+        temp: '26°',
+        cond: '小雨转阴 · 东风 3级',
+        days: ['今天', '周日', '周一', '周二', '周三', '周四', '周五'],
+        hfTemps: [26, 24, 25, 27, 26, 28, 29],
+        bdTemps: [25, 23, 26, 26, 27, 28, 28],
+        ykTemps: [26, 25, 24, 28, 25, 29, 30],
+        table: [
+            { date: '今天 (09-19)', hf: '26° / 18° · 小雨', bd: '25° / 17° · 阴', yk: '26° / 18° · 小雨', diff: '一致 (差 1°C)', ok: true },
+            { date: '周日 (09-20)', hf: '24° / 17° · 多云', bd: '23° / 16° · 阴', yk: '25° / 18° · 阴', diff: '一致 (差 1°C)', ok: true },
+            { date: '周一 (09-21)', hf: '25° / 18° · 阴', bd: '26° / 19° · 多云', yk: '24° / 17° · 阴', diff: '一致 (差 2°C)', ok: true },
+            { date: '周二 (09-22)', hf: '27° / 20° · 多云', bd: '26° / 19° · 晴', yk: '28° / 21° · 多云', diff: '一致 (差 2°C)', ok: true },
+            { date: '周三 (09-23)', hf: '26° / 19° · 晴', bd: '27° / 20° · 晴', yk: '25° / 19° · 晴', diff: '一致 (差 2°C)', ok: true }
+        ]
+    },
+    '广州': {
+        code: '440100',
+        temp: '31°',
+        cond: '雷阵雨 · 微风',
+        days: ['今天', '周日', '周一', '周二', '周三', '周四', '周五'],
+        hfTemps: [31, 30, 32, 33, 31, 32, 33],
+        bdTemps: [32, 29, 31, 32, 30, 33, 34],
+        ykTemps: [31, 30, 33, 32, 32, 31, 33],
+        table: [
+            { date: '今天 (09-19)', hf: '31° / 24° · 雷雨', bd: '32° / 25° · 中雨', yk: '31° / 24° · 雷雨', diff: '一致 (差 1°C)', ok: true },
+            { date: '周日 (09-20)', hf: '30° / 23° · 阵雨', bd: '29° / 22° · 雷雨', yk: '30° / 23° · 多云', diff: '一致 (差 1°C)', ok: true },
+            { date: '周一 (09-21)', hf: '32° / 25° · 多云', bd: '31° / 24° · 晴', yk: '33° / 26° · 多云', diff: '一致 (差 2°C)', ok: true }
+        ]
+    },
+    '成都': {
+        code: '510100',
+        temp: '21°',
+        cond: '多云间阴 · 北风 1级',
+        days: ['今天', '周日', '周一', '周二', '周三', '周四', '周五'],
+        hfTemps: [21, 23, 20, 22, 24, 25, 23],
+        bdTemps: [22, 22, 21, 23, 25, 24, 22],
+        ykTemps: [21, 24, 19, 21, 24, 26, 24],
+        table: [
+            { date: '今天 (09-19)', hf: '21° / 14° · 多云', bd: '22° / 15° · 阴', yk: '21° / 14° · 多云', diff: '一致 (差 1°C)', ok: true },
+            { date: '周日 (09-20)', hf: '23° / 15° · 阴', bd: '22° / 14° · 阴', yk: '24° / 16° · 阴', diff: '一致 (差 2°C)', ok: true }
+        ]
     }
-    setInterval(updateTime, 1000);
-    updateTime();
+};
 
-
-    // --- Auth Logic ---
-    function checkAuth() {
-        const key = localStorage.getItem('adminKey');
-        if (key) {
-            verifyKey(key).then(isValid => {
-                if (isValid) {
-                    showApp();
-                    loadData();
-                } else {
-                    showLogin();
-                }
-            });
-        } else {
-            showLogin();
-        }
+// Toast Notification System
+function quickNotify(msg, isError = false) {
+    const toast = document.getElementById('toastWidget');
+    const content = document.getElementById('toastContent');
+    if (!toast || !content) return;
+    content.textContent = msg;
+    if (isError) {
+        toast.style.borderColor = 'rgba(244, 63, 94, 0.4)';
+        toast.style.boxShadow = '0 10px 30px rgba(244, 63, 94, 0.2)';
+    } else {
+        toast.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+        toast.style.boxShadow = '0 10px 30px rgba(0, 0, 0, 0.8)';
     }
+    toast.classList.add('show');
+    setTimeout(() => toast.classList.remove('show'), 2800);
+}
 
-    async function verifyKey(key) {
-        try {
-            const res = await fetch('/api/v1/admin/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ key: key })
-            });
-            return res.ok;
-        } catch (e) {
-            return false;
-        }
-    }
+// Backend API Caller Helper
+async function apiCall(endpoint, method = 'GET', body = null) {
+    const adminToken = localStorage.getItem('adminToken');
+    const headers = {
+        'Content-Type': 'application/json',
+        'Authorization': adminToken ? `Bearer ${adminToken}` : ''
+    };
+    const opts = { method, headers };
+    if (body) opts.body = JSON.stringify(body);
 
-    function showLogin() {
-        loginModal.style.display = 'flex';
-        appContainer.style.display = 'none';
-        document.body.style.overflow = 'hidden';
-    }
-
-    function showApp() {
-        loginModal.style.display = 'none';
-        appContainer.style.display = 'flex'; // Changed to flex for sidebar layout
-        document.body.style.overflow = 'auto';
-        lucide.createIcons();
-    }
-
-    loginBtn.addEventListener('click', async () => {
-        const key = adminKeyInput.value.trim();
-        if (!key) return;
-
-        // Show loading state
-        const originalBtnText = loginBtn.innerHTML;
-        loginBtn.innerHTML = '<i data-lucide="loader-2" class="spin"></i>登录中...';
-        lucide.createIcons();
-
-        const isValid = await verifyKey(key);
-        if (isValid) {
-            localStorage.setItem('adminKey', key);
-            showApp();
-            loadData();
-            loginError.textContent = '';
-        } else {
-            loginError.textContent = '密钥验证失败，请检查后重试';
-            loginBtn.innerHTML = originalBtnText; // Reset button
-            lucide.createIcons();
-        }
-    });
-
-    logoutBtn.addEventListener('click', () => {
-        if (confirm('确定要退出登录吗？')) {
-            localStorage.removeItem('adminKey');
-            location.reload();
-        }
-    });
-
-    // --- API Helper ---
-    async function apiCall(url, method = 'GET', body = null) {
-        const key = localStorage.getItem('adminKey');
-        const headers = {
-            'X-Admin-Key': key,
-            'Content-Type': 'application/json'
-        };
-
-        const options = { method, headers };
-        if (body) options.body = JSON.stringify(body);
-
-        try {
-            const res = await fetch(url, options);
-            if (res.status === 403) {
-                alert('会话已过期，请重新登录');
-                localStorage.removeItem('adminKey');
-                location.reload();
-                return null;
-            }
-            if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                showToast(errData.detail || `请求失败 (${res.status})`, 'error');
-                return null;
-            }
-            return res.json();
-        } catch (error) {
-            console.error('API Error:', error);
-            showToast('请求失败，请检查网络', 'error');
+    try {
+        const res = await fetch(endpoint, opts);
+        if (res.status === 403) {
+            localStorage.removeItem('adminToken');
+            showLoginModal();
+            quickNotify('管理会话已失效或无权限，请重新登录', true);
             return null;
         }
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            quickNotify(err.detail || `请求失败 (${res.status})`, true);
+            return null;
+        }
+        return await res.json();
+    } catch (e) {
+        console.error('API Error:', e);
+        quickNotify('网络异常，请确认后端服务已启动', true);
+        return null;
+    }
+}
+
+// --- Admin Authentication ---
+function showLoginModal() {
+    const modal = document.getElementById('loginModal');
+    if (modal) {
+        modal.style.display = 'flex';
+        document.getElementById('loginErrorMsg').textContent = '';
+        document.getElementById('adminKeyInput').focus();
+    }
+}
+
+function hideLoginModal() {
+    const modal = document.getElementById('loginModal');
+    if (modal) modal.style.display = 'none';
+}
+
+async function handleAdminLogin() {
+    const keyInput = document.getElementById('adminKeyInput');
+    const key = keyInput.value.trim();
+    const errEl = document.getElementById('loginErrorMsg');
+    const btn = document.getElementById('loginSubmitBtn');
+
+    if (!key) {
+        errEl.textContent = '请输入管理员密钥';
+        return;
     }
 
-    // --- Data Loading ---
-    function loadData() {
-        loadClientKeys();
-        loadChannels();
-    }
+    btn.disabled = true;
+    btn.innerHTML = '<span>验证中...</span>';
 
-    // --- Tabs Logic ---
-    navItems.forEach(item => {
-        item.addEventListener('click', () => {
-            if (item.id === 'logoutBtn') return;
-
-            const tabId = item.getAttribute('data-tab');
-
-            // Update Nav
-            navItems.forEach(nav => nav.classList.remove('active'));
-            item.classList.add('active');
-
-            // Show Section
-            tabSections.forEach(section => {
-                const shouldShow = section.id === `section-${tabId}`;
-                section.style.display = shouldShow ? 'block' : 'none';
-                section.classList.toggle('active-section', shouldShow);
-            });
-
-            // Update Header Title
-            if (tabId === 'clients') {
-                pageTitle.textContent = '客户端密钥';
-                pageSubtitle.textContent = '管理 API 访问权限与统计';
-            } else if (tabId === 'channels') {
-                pageTitle.textContent = '数据渠道管理';
-                pageSubtitle.textContent = '监控三方天气源状态与配额';
-            }
-
-            // Re-render icons for new content
-            lucide.createIcons();
+    try {
+        const res = await fetch('/api/v1/admin/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key })
         });
+
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.token) {
+            localStorage.setItem('adminToken', data.token);
+            localStorage.removeItem('adminKey');
+            keyInput.value = '';
+            hideLoginModal();
+            quickNotify('管理员鉴权成功，已签发会话令牌');
+            await loadAllData();
+        } else {
+            errEl.textContent = data.detail || '管理员密钥验证失败，请核对后重试';
+        }
+    } catch (e) {
+        errEl.textContent = '无法连接到后端认证服务';
+    } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<span>验证并进入控制台</span><i data-lucide="arrow-right" style="width: 16px; height: 16px;"></i>';
+        lucide.createIcons();
+    }
+}
+
+async function handleLogout() {
+    if (confirm('确定要退出当前管理员控制台吗？')) {
+        const token = localStorage.getItem('adminToken');
+        if (token) {
+            await fetch('/api/v1/admin/logout', {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${token}` }
+            }).catch(() => {});
+        }
+        localStorage.removeItem('adminToken');
+        localStorage.removeItem('adminKey');
+        location.reload();
+    }
+}
+
+// --- Tab Navigation Switcher ---
+function switchNavTab(tabId, elem) {
+    appState.currentTab = tabId;
+    document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+    if (elem) elem.classList.add('active');
+
+    document.querySelectorAll('.tab-view').forEach(v => v.classList.remove('active'));
+    const targetView = document.getElementById(`tab-${tabId}`);
+    if (targetView) targetView.classList.add('active');
+
+    const tabMeta = {
+        'overview': { title: '监控大屏概览与流向拓扑', badge: '实时监控中', icon: 'gauge' },
+        'insights': { title: '气象多源异构同屏比对核对所', badge: '多源核验', icon: 'git-compare' },
+        'channels': { title: '数据渠道配置与 Key 池管理', badge: '轮询熔断池', icon: 'layers' },
+        'clients': { title: '客户端 API Key 与网关访问控制', badge: 'QPM 与 IP 白名单', icon: 'shield-check' },
+        'scheduler': { title: 'Celery Beat 动态定时采集调度控制台', badge: '热重载机制', icon: 'calendar-clock' },
+        'playground': { title: 'API 交互沙盒与实时联调', badge: '沙盒环境', icon: 'terminal' }
+    };
+
+    const meta = tabMeta[tabId];
+    if (meta) {
+        const headerTitle = document.getElementById('stageHeaderTitle');
+        if (headerTitle) {
+            headerTitle.innerHTML = `<i data-lucide="${meta.icon}" style="width: 16px; height: 16px; color: var(--accent-cyan);"></i><span>${meta.title}</span>`;
+        }
+        const headerBadge = document.getElementById('stageHeaderBadge');
+        if (headerBadge) headerBadge.textContent = meta.badge;
+        lucide.createIcons();
+    }
+
+    if (tabId === 'insights') {
+        setTimeout(renderCompareChart, 60);
+    }
+}
+
+// --- Data Loading & Ingestion ---
+async function loadAllData() {
+    const [keys, channels] = await Promise.all([
+        apiCall('/api/v1/admin/keys'),
+        apiCall('/api/v1/admin/channels')
+    ]);
+
+    if (keys) appState.clientKeys = keys;
+    if (channels) appState.channels = channels;
+
+    renderOverview();
+    renderChannelsView();
+    renderClientsView();
+    renderSchedulerView();
+    populatePlaygroundKeys();
+
+    // Load Insights Cross-Check data
+    try {
+        await loadInsightCities();
+        await loadInsightCityWeather(currentActiveCity, false);
+    } catch (e) {
+        console.warn('Insights load deferred or offline:', e);
+    }
+
+    lucide.createIcons();
+}
+
+// 1. Overview Tab Rendering
+function renderOverview() {
+    const keys = appState.clientKeys || [];
+    const channels = appState.channels || [];
+
+    let todayTotal = 0;
+    let total7d = 0;
+    keys.forEach(k => {
+        const stats = k.stats || {};
+        todayTotal += Object.values(stats)[0] || 0;
+        total7d += (k.total_usage_7d || 0);
     });
 
-    // --- Toast Notification ---
-    function showToast(message, type = 'success') {
-        const toast = document.createElement('div');
-        toast.className = `toast toast-${type}`;
-        toast.style.cssText = `
-            position: fixed;
-            bottom: 24px;
-            right: 24px;
-            background: ${type === 'success' ? 'var(--success)' : 'var(--danger)'};
-            color: white;
-            padding: 12px 24px;
-            border-radius: 8px;
-            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-            z-index: 1000;
-            animation: slideIn 0.3s ease;
-            font-weight: 500;
-            display: flex;
-            align-items: center;
-            gap: 8px;
+    // Update KPI Box
+    const kpiToday = document.getElementById('kpiTodayCalls');
+    if (kpiToday) kpiToday.textContent = todayTotal.toLocaleString();
+
+    const kpiHealth = document.getElementById('kpiChannelHealth');
+    if (kpiHealth) {
+        let totalKeyCount = 0;
+        let activeKeyCount = 0;
+        channels.forEach(ch => {
+            (ch.keys_pool || []).forEach(kp => {
+                totalKeyCount++;
+                if (kp.status === 'active') activeKeyCount++;
+            });
+        });
+        const pct = totalKeyCount > 0 ? Math.round((activeKeyCount / totalKeyCount) * 100) : 100;
+        kpiHealth.textContent = `${pct}%`;
+    }
+
+    // Overview Left: Client Keys Mini List
+    const clientListWrap = document.getElementById('overviewClientKeysList');
+    if (clientListWrap) {
+        if (keys.length === 0) {
+            clientListWrap.innerHTML = '<div style="color: var(--text-muted); font-size: 12px; padding: 24px; text-align: center;">暂无客户端访问密钥，可点击右上角颁发新 Key</div>';
+        } else {
+            clientListWrap.innerHTML = keys.slice(0, 5).map(k => {
+                const todayUsage = Object.values(k.stats || {})[0] || 0;
+                const tokenShort = k.key.length > 18 ? k.key.slice(0, 10) + '...' + k.key.slice(-4) : k.key;
+                const ipsStr = (k.ip_whitelist || []).join('\\n');
+                const ipEnabled = !!k.ip_whitelist_enabled;
+                const qpm = k.qpm_limit || 0;
+                return `
+                <div class="client-key-row-mini">
+                    <div class="key-title-wrap">
+                        <div>
+                            <div class="key-name-txt">${k.name}</div>
+                            <div class="key-token-mono">${tokenShort}</div>
+                        </div>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 12px;">
+                        <span class="key-tag-qpm" style="background: rgba(129, 140, 248, 0.12); color: var(--accent-indigo); border: 1px solid rgba(129, 140, 248, 0.3);">限流: ${qpm > 0 ? qpm + ' QPM' : '无限制'}</span>
+                        <div class="key-usage-highlight">
+                            <span class="usage-caption">今日调用</span>
+                            <span class="usage-number">${todayUsage.toLocaleString()} <span class="usage-unit">次</span></span>
+                        </div>
+                        <button class="btn-action-sm" title="编辑密钥配置" onclick="openKeyDrawer('${k.name}', '${k.key}', ${qpm}, '${ipsStr.replace(/\\n/g, '\\\\n')}', ${ipEnabled})">
+                            <i data-lucide="settings-2" style="width: 14px; height: 14px;"></i>
+                        </button>
+                    </div>
+                </div>
+                `;
+            }).join('');
+        }
+    }
+
+    // Overview Right: Channel Watermarks
+    const watermarkCard = document.getElementById('overviewChannelWatermarksCard');
+    if (watermarkCard) {
+        let watermarksHtml = `
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+                <div class="panel-title">
+                    <i data-lucide="layers" style="width: 15px; height: 15px; color: var(--accent-cyan);"></i>
+                    <span>上游渠道 Key 池今日配额消耗水位</span>
+                </div>
+            </div>
         `;
 
-        // Add icon based on type
-        const iconName = type === 'success' ? 'check-circle' : 'alert-circle';
-        toast.innerHTML = `<i data-lucide="${iconName}"></i> ${message}`;
-
-        document.body.appendChild(toast);
-        lucide.createIcons();
-
-        setTimeout(() => {
-            toast.style.animation = 'slideOut 0.3s ease forwards';
-            setTimeout(() => toast.remove(), 300);
-        }, 3000);
-    }
-
-    // Add slide animations to document head
-    const styleSheet = document.createElement("style");
-    styleSheet.innerText = `
-        @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
-        @keyframes slideOut { from { transform: translateX(0); opacity: 1; } to { transform: translateX(100%); opacity: 0; } }
-        .spin { animation: spin 1s linear infinite; }
-        @keyframes spin { 100% { transform: rotate(360deg); } }
-    `;
-    document.head.appendChild(styleSheet);
-
-
-    // --- Client Keys ---
-    async function loadClientKeys() {
-        const keys = await apiCall('/api/v1/admin/keys');
-        if (!keys) return;
-
-        // Calculate Total Usage
-        const totalToday = keys.reduce((sum, k) => {
-            const todayVal = Object.values(k.stats)[0] || 0;
-            return sum + todayVal;
-        }, 0);
-        document.getElementById('totalClientUsage').textContent = totalToday.toLocaleString();
-
-        clientKeyList.innerHTML = keys.map(k => {
-            const keyData = JSON.stringify(k).replace(/"/g, '&quot;');
-            const todayUsage = Object.values(k.stats)[0] || 0;
-
-            return `
-            <div class="glass-card key-card">
-                <div class="key-card-header">
-                    <div>
-                        <div class="key-title">${k.name}</div>
-                        <div class="key-meta">
-                            <span class="badge" style="background: rgba(255,255,255,0.1); color: var(--text-muted)">
-                                ${new Date(k.created_at).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })}
-                            </span>
-                            ${k.qpm_limit > 0 ? `<span class="badge badge-warning">QPM:${k.qpm_limit}</span>` : ''}
-
-                            ${k.ip_whitelist_enabled ? `<span class="badge badge-success">IP限制</span>` : ''}
-                        </div>
-                    </div>
-                </div>
-                
-                <div class="key-display">${k.key}</div>
-                
-                <div class="stats-container">
-                    <div class="key-stats-row">
-                        <div class="stat-item">
-                            <div class="label">今日调用</div>
-                            <div class="value">${todayUsage}</div>
-                        </div>
-                        <div class="stat-item">
-                            <div class="label">7日总量</div>
-                            <div class="value">${k.total_usage_7d}</div>
-                        </div>
-                        <div class="card-actions-overlay">
-                            <button class="btn-icon-only" onclick="openEditClientKey('${keyData}')" title="编辑">
-                                <i data-lucide="settings-2"></i>
-                            </button>
-                            <button class="btn-icon-only danger" onclick="deleteClientKey('${k.key}')" title="删除">
-                                <i data-lucide="trash-2"></i>
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        `}).join('');
-
-        lucide.createIcons();
-    }
-
-    window.deleteClientKey = async (key) => {
-        if (!confirm('确定要删除该密钥吗？此操作不可恢复。')) return;
-        await apiCall(`/api/v1/admin/keys/${key}`, 'DELETE');
-        showToast('密钥已删除');
-        loadClientKeys();
-    };
-
-    window.openAddClientKey = () => {
-        newKeyName.value = '';
-        createKeyModal.style.display = 'flex';
-    };
-
-    // Edit Logic
-    const editKeyModal = document.getElementById('editKeyModal');
-    const editKeyId = document.getElementById('editKeyId');
-    const editKeyValue = document.getElementById('editKeyValue');
-    const editKeyQpm = document.getElementById('editKeyQpm');
-    const editKeyIpList = document.getElementById('editKeyIpList');
-    const editKeyIpEnabled = document.getElementById('editKeyIpEnabled');
-    const submitEditKey = document.getElementById('submitEditKey');
-
-    window.openEditClientKey = (keyDataStr) => {
-        const k = JSON.parse(keyDataStr);
-        editKeyId.value = k.key;
-        if (editKeyValue) editKeyValue.value = k.key;
-        editKeyQpm.value = k.qpm_limit || 0;
-        editKeyIpList.value = (k.ip_whitelist || []).join('\n');
-        editKeyIpEnabled.checked = k.ip_whitelist_enabled || false;
-        editKeyModal.style.display = 'flex';
-    };
-
-    submitEditKey.onclick = async () => {
-        const originalKey = editKeyId.value;
-        const newKey = editKeyValue ? editKeyValue.value.trim() : originalKey;
-        if (!newKey) return alert('密钥值不能为空');
-
-        const qpm = parseInt(editKeyQpm.value) || 0;
-        const ipList = editKeyIpList.value.split('\n').map(ip => ip.trim()).filter(ip => ip);
-        const ipEnabled = editKeyIpEnabled.checked;
-
-        const payload = {
-            qpm_limit: qpm,
-            ip_whitelist: ipList,
-            ip_whitelist_enabled: ipEnabled
+        const colors = {
+            hefeng: { color: 'var(--hefeng-color)', grad: 'linear-gradient(90deg, #0284c7, #38bdf8)' },
+            baidu: { color: 'var(--baidu-color)', grad: 'linear-gradient(90deg, #059669, #10b981)' },
+            yiketianqi: { color: 'var(--yike-color)', grad: 'linear-gradient(90deg, #d97706, #f59e0b)' }
         };
 
-        if (newKey !== originalKey) {
-            payload.new_key = newKey;
+        channels.forEach(ch => {
+            const chId = ch._id;
+            const chName = ch.name || chId;
+            const keysPool = ch.keys_pool || [];
+            const activeKeys = keysPool.filter(k => k.status === 'active');
+            
+            let totalDailyLimit = 0;
+            let todayUsed = 0;
+
+            keysPool.forEach(kp => {
+                totalDailyLimit += (kp.daily_limit || 2000);
+                const stats = kp.stats || {};
+                todayUsed += Object.values(stats)[0] || 0;
+            });
+
+            const pct = totalDailyLimit > 0 ? Math.min(100, Math.round((todayUsed / totalDailyLimit) * 100)) : 0;
+            const cInfo = colors[chId] || { color: 'var(--accent-cyan)', grad: 'linear-gradient(90deg, #0284c7, #38bdf8)' };
+
+            watermarksHtml += `
+            <div class="channel-watermark-row">
+                <div class="watermark-top">
+                    <div>
+                        <strong style="color: #fff;">${chName}</strong>
+                        <span style="color: var(--text-muted); font-size: 11px; margin-left: 6px;">${activeKeys.length}/${keysPool.length} 个可用 Key</span>
+                    </div>
+                    <span style="color: ${cInfo.color}; font-family: var(--font-mono); font-weight: 600;">${todayUsed.toLocaleString()} / ${totalDailyLimit.toLocaleString()} (${pct}%)</span>
+                </div>
+                <div class="progress-bar-bg">
+                    <div class="progress-bar-fill" style="width: ${pct}%; background: ${cInfo.grad};"></div>
+                </div>
+            </div>
+            `;
+        });
+
+        watermarkCard.innerHTML = watermarksHtml;
+    }
+}
+
+// 2. Clients Tab Rendering
+function renderClientsView() {
+    const keys = appState.clientKeys || [];
+
+    let todayTotal = 0;
+    let total7d = 0;
+    keys.forEach(k => {
+        const stats = k.stats || {};
+        todayTotal += Object.values(stats)[0] || 0;
+        total7d += (k.total_usage_7d || 0);
+    });
+
+    const elToday = document.getElementById('clientTabTodayUsage');
+    if (elToday) elToday.innerHTML = `${todayTotal.toLocaleString()} <span style="font-size: 12px; font-weight: normal; color: var(--text-muted);">次</span>`;
+
+    const el7d = document.getElementById('clientTab7dUsage');
+    if (el7d) el7d.innerHTML = `${total7d.toLocaleString()} <span style="font-size: 12px; font-weight: normal; color: var(--text-muted);">次</span>`;
+
+    const elCount = document.getElementById('clientTabCount');
+    if (elCount) elCount.innerHTML = `${keys.length} <span style="font-size: 12px; font-weight: normal; color: var(--text-muted);">组</span>`;
+
+    const tbody = document.getElementById('clientKeysTableBody');
+    if (!tbody) return;
+
+    if (keys.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 24px;">暂无客户端访问密钥</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = keys.map(k => {
+        const todayUsage = Object.values(k.stats || {})[0] || 0;
+        const total7d = k.total_usage_7d || 0;
+        const qpm = k.qpm_limit || 0;
+        const ips = k.ip_whitelist || [];
+        const ipEnabled = !!k.ip_whitelist_enabled;
+        const ipsStr = ips.join('\\n');
+
+        let ipBadge = '<span style="color: var(--text-muted); font-size: 12px;">未启用白名单</span>';
+        if (ipEnabled && ips.length > 0) {
+            ipBadge = `<span class="badge badge-info" style="font-size: 11px;">已绑定 ${ips.length} 个 IP</span>`;
         }
 
-        const res = await apiCall(`/api/v1/admin/keys/${encodeURIComponent(originalKey)}`, 'PUT', payload);
-        if (!res) return;
+        return `
+        <tr>
+            <td style="font-weight: 600; color: #fff;">${k.name}</td>
+            <td>
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <span class="token-mono">${k.key}</span>
+                    <button class="btn-action-sm" title="复制完整 Key" onclick="copyToClipboard('${k.key}')">
+                        <i data-lucide="copy" style="width: 12px; height: 12px;"></i>
+                    </button>
+                </div>
+            </td>
+            <td>${qpm > 0 ? `<span class="badge badge-warning">${qpm} req/min</span>` : '<span style="color: var(--text-muted);">不限制</span>'}</td>
+            <td>${ipBadge}</td>
+            <td><span style="font-family: var(--font-mono); font-weight: 700; color: var(--accent-cyan); font-size: 13px;">${todayUsage.toLocaleString()} 次</span></td>
+            <td><span style="font-family: var(--font-mono); font-weight: 600; color: #fff;">${total7d.toLocaleString()} 次</span></td>
+            <td>
+                <div style="display: flex; align-items: center; gap: 6px;">
+                    <button class="btn-zinc" style="padding: 4px 8px; font-size: 11px;" onclick="openKeyDrawer('${k.name}', '${k.key}', ${qpm}, '${ipsStr.replace(/\\n/g, '\\\\n')}', ${ipEnabled})">
+                        <i data-lucide="sliders" style="width: 12px; height: 12px;"></i>
+                        编辑
+                    </button>
+                    <button class="btn-zinc" style="padding: 4px 8px; font-size: 11px; color: var(--accent-rose); border-color: rgba(244, 63, 94, 0.2);" onclick="deleteClientKey('${k.key}')">
+                        <i data-lucide="trash-2" style="width: 12px; height: 12px;"></i>
+                    </button>
+                </div>
+            </td>
+        </tr>
+        `;
+    }).join('');
+}
 
-        editKeyModal.style.display = 'none';
-        showToast('配置已更新');
-        loadClientKeys();
-    };
-
-    submitCreateKey.onclick = async () => {
-        const name = newKeyName.value.trim();
-        if (!name) return alert('请输入名称');
-
-        await apiCall('/api/v1/admin/keys', 'POST', { name });
-        createKeyModal.style.display = 'none';
-        newKeyName.value = '';
-        showToast('密钥创建成功');
-        loadClientKeys();
-    };
-
-    // --- Channels ---
-    let currentChannel = null;
-
-    async function loadChannels() {
-        const channels = await apiCall('/api/v1/admin/channels');
-        if (!channels) return;
-
-        // Calculate Channel Stats
-        const channelOverviewHTML = channels.map(c => {
-            const keys = c.keys_pool || [];
-            const keyCount = keys.length;
-            const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
-
-            const channelTodayUsage = keys.reduce((sum, k) => {
-                const stats = k.stats || {};
-                return sum + (stats[todayStr] || 0);
-            }, 0);
+// 3. Channels Tab Rendering
+function renderChannelsView() {
+    const channels = appState.channels || [];
+    const cardsContainer = document.getElementById('channelSummaryCardsContainer');
+    if (cardsContainer) {
+        cardsContainer.innerHTML = channels.map(ch => {
+            const keys = ch.keys_pool || [];
+            const activeKeys = keys.filter(k => k.status === 'active');
+            let totalLimit = 0;
+            keys.forEach(k => totalLimit += (k.daily_limit || 2000));
+            const isActive = ch.is_active !== false;
 
             return `
-                <div class="stat-card glass-card">
-                    <div class="stat-icon-bg" style="background: rgba(16, 185, 129, 0.1); color: var(--success)">
-                        <i data-lucide="${c._id === 'hefeng' ? 'cloud-rain' : 'sun'}"></i>
+            <div class="channel-summary-card">
+                <div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                        <strong style="font-size: 14px; color: #fff;">${ch.name || ch._id} (${ch._id})</strong>
+                        <span style="font-size: 11px; color: ${isActive ? 'var(--accent-emerald)' : 'var(--accent-rose)'}; background: ${isActive ? 'rgba(16, 185, 129, 0.1)' : 'rgba(244, 63, 94, 0.1)'}; padding: 2px 6px; border-radius: 4px;">
+                            ${isActive ? '启用中' : '已停用'}
+                        </span>
                     </div>
-                    <div class="stat-content">
-                        <div class="stat-label">${c._id.toUpperCase()} (KEYS: ${keyCount})</div>
-                        <div class="stat-value">${channelTodayUsage.toLocaleString()}</div>
+                    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px;">提供多维度天气实况与预报报文聚合</p>
+                    <div style="font-size: 11px; color: var(--text-secondary); line-height: 1.6;">
+                        <div>• 每日总限额: <strong>${totalLimit.toLocaleString()} 次</strong></div>
+                        <div>• 当前可用 Key: <strong>${activeKeys.length} / ${keys.length} 个</strong></div>
                     </div>
                 </div>
+                <button class="btn-zinc" style="margin-top: 16px; justify-content: center;" onclick="triggerManualUpdate('${ch._id}')">
+                    <i data-lucide="refresh-cw" style="width: 13px; height: 13px;"></i>
+                    <span>手动触发异步更新</span>
+                </button>
+            </div>
             `;
         }).join('');
+    }
 
-        document.getElementById('channelOverview').innerHTML = channelOverviewHTML;
+    // Channel Keys Table
+    const tbody = document.getElementById('channelKeysTableBody');
+    if (!tbody) return;
 
-        channelList.innerHTML = channels.map(c => {
-            const keys = c.keys_pool || [];
-            const totalCalls = keys.reduce((sum, k) => sum + (k.total_3d || 0), 0);
-            const cronText = c.cron || '未配置';
-            const isActive = c.is_active !== false;
-            const randomDelay = c.random_delay !== undefined ? c.random_delay : 10;
+    let rowsHtml = '';
+    channels.forEach(ch => {
+        const chId = ch._id;
+        const chName = ch.name || chId;
+        const keys = ch.keys_pool || [];
 
-            return `
-            <div class="glass-card channel-card">
-                <div class="card-header" style="padding: 1.5rem; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
-                    <div class="card-title-group">
-                        <div class="card-title" style="display: flex; align-items: center; gap: 8px;">
-                            <span class="channel-status-dot ${isActive ? '' : 'inactive'}"></span>
-                            ${c._id.toUpperCase()}
-                            <span class="badge ${isActive ? 'badge-info' : 'badge-warning'}" style="font-family: monospace; font-size: 0.75rem; margin-left: 6px; display: inline-flex; align-items: center; gap: 4px;">
-                                <i data-lucide="clock" style="width: 12px; height: 12px;"></i> ${cronText}
-                            </span>
-                        </div>
-                        <div class="card-subtitle" style="color: var(--text-muted); font-size: 0.85rem;">3日总调用: ${totalCalls} | 抖动延时: 0~${randomDelay}s</div>
+        keys.forEach(kp => {
+            const stats = kp.stats || {};
+            const dates = Object.keys(stats).sort();
+            const d0 = stats[dates[0]] || 0;
+            const d1 = stats[dates[1]] || 0;
+            const d2 = stats[dates[2]] || 0;
+            const total3d = kp.total_3d || (d0 + d1 + d2);
+            const isKeyActive = kp.status === 'active';
+            const dailyLimit = kp.daily_limit || 2000;
+            const usedPct = dailyLimit > 0 ? Math.round((d0 / dailyLimit) * 100) : 0;
+            const descText = kp.desc || kp.note || kp.description || '-';
+
+            const isCircuitOpen = !!kp.is_circuit_open && (kp.invalid_ttl || 0) > 0;
+            const cooldownText = kp.invalid_ttl >= 3600
+                ? `${Math.ceil(kp.invalid_ttl / 3600)}h`
+                : `${Math.max(1, Math.ceil((kp.invalid_ttl || 0) / 60))}m`;
+
+            rowsHtml += `
+            <tr>
+                <!-- 1. 所属渠道 -->
+                <td><strong style="color: #fff;">${chName}</strong></td>
+
+                <!-- 2. Key 令牌 / ID -->
+                <td>
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                        <span class="token-mono" style="max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${kp.key}">${kp.key}</span>
+                        <button class="btn-action-sm" title="复制" onclick="copyToClipboard('${kp.key}')">
+                            <i data-lucide="copy" style="width: 12px; height: 12px;"></i>
+                        </button>
                     </div>
-                    <div class="card-actions" style="display: flex; gap: 10px; flex-wrap: wrap;">
-                         <button class="btn-primary" style="padding: 6px 12px; font-size: 0.85rem;" onclick="triggerChannelUpdate('${c._id}')">
-                            <i data-lucide="refresh-cw" style="width: 14px;"></i> 一键更新
-                        </button>
-                        <button class="btn-primary" style="padding: 6px 12px; font-size: 0.85rem; background: transparent; border: 1px solid var(--border-color);" onclick="openEditScheduleModal('${c._id}', '${c.cron || ''}', ${isActive}, ${randomDelay})">
-                            <i data-lucide="calendar" style="width: 14px;"></i> 定时调度
-                        </button>
-                        <button class="btn-primary" style="padding: 6px 12px; font-size: 0.85rem; background: transparent; border: 1px solid var(--border-color);" onclick="openAddChannelKey('${c._id}')">
-                            <i data-lucide="plus" style="width: 14px;"></i> 添加 Key
+                </td>
+
+                <!-- 3. 启用与熔断状态 -->
+                <td>
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                        <label class="switch">
+                            <input type="checkbox" ${isKeyActive ? 'checked' : ''} onchange="toggleChannelKeyActive(this, '${chId}', '${kp.key}')">
+                            <span class="slider"></span>
+                        </label>
+                        <span class="key-status-text" style="font-size: 11.5px; color: ${isKeyActive ? 'var(--accent-emerald)' : 'var(--text-muted)'};">
+                            ${isKeyActive ? '轮询中' : '已禁用'}
+                        </span>
+                        ${isCircuitOpen ? `<span class="badge badge-warning" title="Redis 熔断剩余时间" style="font-size: 10px;">熔断冷却 ${cooldownText}</span>` : ''}
+                    </div>
+                </td>
+
+                <!-- 4. 每日限额 -->
+                <td>${dailyLimit.toLocaleString()} 次/日</td>
+
+                <!-- 5. 今日已用 -->
+                <td>
+                    <span style="font-family: var(--font-mono); font-weight: 600; color: #fff;">${d0.toLocaleString()} 次</span>
+                    <span style="color: var(--text-muted); font-size: 11px; margin-left: 4px;">(${usedPct}%)</span>
+                </td>
+
+                <!-- 6. 近3日调用统计 -->
+                <td>
+                    <div class="sparkline-wrap" title="近3日趋势: ${d2} -> ${d1} -> ${d0}">
+                        <div class="spark-bar" style="height: ${Math.max(4, Math.min(22, d2 / 20))}px;"></div>
+                        <div class="spark-bar" style="height: ${Math.max(4, Math.min(22, d1 / 20))}px;"></div>
+                        <div class="spark-bar" style="height: ${Math.max(4, Math.min(22, d0 / 20))}px;"></div>
+                        <span style="font-size: 11px; font-family: var(--font-mono); margin-left: 6px; color: var(--text-muted);">${total3d.toLocaleString()} 次</span>
+                    </div>
+                </td>
+
+                <!-- 7. 备注描述 -->
+                <td>
+                    <span style="color: var(--text-muted); font-size: 12px;">${descText}</span>
+                </td>
+
+                <!-- 8. 操作 -->
+                <td>
+                    <div style="display: flex; align-items: center; gap: 6px;">
+                        ${isCircuitOpen ? `<button class="btn-action-sm" style="color: var(--accent-amber);" title="解除熔断" onclick="unblockChannelKey('${chId}', '${kp.key}')"><i data-lucide="zap" style="width: 13px; height: 13px;"></i></button>` : ''}
+                        <button class="btn-action-sm" style="color: var(--accent-rose);" title="移除此 Key" onclick="deleteChannelKey('${chId}', '${kp.key}')">
+                            <i data-lucide="trash-2" style="width: 13px; height: 13px;"></i>
                         </button>
                     </div>
-                </div>
-                
-                <div class="key-table-wrapper" style="padding: 0 1.5rem 1.5rem;">
-                    <table class="channel-key-table">
-                        <thead>
-                            <tr>
-                                <th>Key / 备注</th>
-                                <th>状态</th>
-                                <th>限额</th>
-                                <th>3日统计</th>
-                                <th>操作</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${keys.map(k => {
-                const statsStr = Object.entries(k.stats || {})
-                    .sort((a, b) => b[0].localeCompare(a[0]))
-                    .slice(0, 3)
-                    .map(([date, count]) => `
-                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 4px;">
-                            <span style="font-size: 0.8rem; color: var(--text-muted)">${date.slice(5)}</span>
-                            <span style="font-family: 'JetBrains Mono'; font-weight: 700; color: ${count > 0 ? 'var(--success)' : 'var(--text-muted)'}; font-size: 0.95rem;">${count}</span>
-                        </div>
-                    `)
-                    .join('');
+                </td>
+            </tr>
+            `;
+        });
+    });
 
+    if (!rowsHtml) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">各渠道暂无 Key，请点击上方添加</td></tr>';
+    } else {
+        tbody.innerHTML = rowsHtml;
+    }
+}
+
+// 4. Scheduler Tab Rendering (Celery Multi-Cron)
+function renderSchedulerView() {
+    const channels = appState.channels || [];
+
+    channels.forEach(ch => {
+        const chId = ch._id;
+        let rules = [];
+        const cronVal = ch.cron || '';
+        if (typeof cronVal === 'string') {
+            rules = cronVal.split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
+        } else if (Array.isArray(cronVal)) {
+            rules = cronVal;
+        }
+
+        const isActive = ch.is_active !== false;
+        const wMin = ch.wait_min !== undefined ? ch.wait_min : 1;
+        const wMax = ch.wait_max !== undefined ? ch.wait_max : 3;
+        const delayLabelText = `${wMin}~${wMax}s 延时`;
+
+        if (chId === 'hefeng') {
+            const toggle = document.getElementById('schedActiveHefeng');
+            if (toggle) toggle.checked = isActive;
+            const countBadge = document.getElementById('hefengCronCount');
+            if (countBadge) countBadge.textContent = rules.length + ' 条';
+            const delayEl = document.getElementById('hefengDelayText');
+            if (delayEl) delayEl.textContent = delayLabelText;
+            renderCronPills('hefengCronList', rules);
+        } else if (chId === 'baidu') {
+            const toggle = document.getElementById('schedActiveBaidu');
+            if (toggle) toggle.checked = isActive;
+            const countBadge = document.getElementById('baiduCronCount');
+            if (countBadge) countBadge.textContent = rules.length + ' 条';
+            const delayEl = document.getElementById('baiduDelayText');
+            if (delayEl) delayEl.textContent = delayLabelText;
+            renderCronPills('baiduCronList', rules);
+        } else if (chId === 'yiketianqi') {
+            const toggle = document.getElementById('schedActiveYike');
+            if (toggle) toggle.checked = isActive;
+            const countBadge = document.getElementById('yikeCronCount');
+            if (countBadge) countBadge.textContent = rules.length + ' 条';
+            const delayEl = document.getElementById('yikeDelayText');
+            if (delayEl) delayEl.textContent = delayLabelText;
+            renderCronPills('yikeCronList', rules);
+        }
+    });
+}
+
+function renderCronPills(containerId, rules) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    container.innerHTML = '';
+    if (rules.length === 0) {
+        container.innerHTML = '<span style="font-size: 11px; color: var(--text-muted);">暂无配置定时采集规则</span>';
+        return;
+    }
+    rules.slice(0, 6).forEach(rule => {
+        const item = document.createElement('div');
+        item.className = 'sched-cron-badge-item';
+        item.innerHTML = `<span>${rule}</span><span style="color: var(--text-muted); font-size: 10px;">定时规则</span>`;
+        container.appendChild(item);
+    });
+}
+
+// 5. Playground Key Ingestion
+function populatePlaygroundKeys() {
+    const select = document.getElementById('playKeySelect');
+    if (!select) return;
+
+    const keys = appState.clientKeys || [];
+    let optionsHtml = '';
+    keys.forEach(k => {
+        const shortKey = k.key.length > 16 ? k.key.slice(0, 10) + '...' : k.key;
+        optionsHtml += `<option value="${k.key}">${k.name} (${shortKey})</option>`;
+    });
+    optionsHtml += '<option value="custom">自定义输入 X-API-Key...</option>';
+    select.innerHTML = optionsHtml;
+}
+
+// --- Client Key Operations ---
+function openAddClientModal() {
+    const modal = document.getElementById('addClientKeyModal');
+    if (modal) {
+        document.getElementById('newClientNameInput').value = '';
+        document.getElementById('newClientQpmInput').value = '60';
+        modal.style.display = 'flex';
+        document.getElementById('newClientNameInput').focus();
+    }
+}
+
+function closeAddClientModal() {
+    const modal = document.getElementById('addClientKeyModal');
+    if (modal) modal.style.display = 'none';
+}
+
+async function submitNewClientKey() {
+    const nameInput = document.getElementById('newClientNameInput');
+    const qpmInput = document.getElementById('newClientQpmInput');
+    const name = nameInput.value.trim() || '新应用终端';
+    const qpm = parseInt(qpmInput.value) || 60;
+
+    const res = await apiCall('/api/v1/admin/keys', 'POST', { name });
+    if (res && res.key) {
+        // If QPM differs from default, update it
+        if (qpm !== 60) {
+            await apiCall(`/api/v1/admin/keys/${res.key}`, 'PUT', { qpm_limit: qpm });
+        }
+        closeAddClientModal();
+        quickNotify(`客户端密钥 [${name}] 创建成功`);
+        await loadAllData();
+    }
+}
+
+let originalClientKey = '';
+function openKeyDrawer(name, token, qpm, ips, ipEnabled) {
+    originalClientKey = token;
+    document.getElementById('drawerHeading').textContent = `编辑客户端密钥: ${name}`;
+    document.getElementById('drawerKeyName').value = name;
+    document.getElementById('drawerKeyValue').value = token;
+    document.getElementById('drawerKeyQpm').value = qpm;
+    document.getElementById('drawerKeyIps').value = ips || '';
+    document.getElementById('drawerKeyIpEnabled').checked = !!ipEnabled;
+    document.getElementById('clientKeyDrawer').style.display = 'flex';
+    lucide.createIcons();
+}
+
+function closeKeyDrawer() {
+    document.getElementById('clientKeyDrawer').style.display = 'none';
+}
+
+async function saveKeyDrawer() {
+    const newKeyVal = document.getElementById('drawerKeyValue').value.trim();
+    const qpm = parseInt(document.getElementById('drawerKeyQpm').value) || 0;
+    const ipsRaw = document.getElementById('drawerKeyIps').value.trim();
+    const ipEnabled = document.getElementById('drawerKeyIpEnabled').checked;
+
+    const ipList = ipsRaw ? ipsRaw.split(/[\\n,]+/).map(s => s.trim()).filter(Boolean) : [];
+
+    const payload = {
+        qpm_limit: qpm,
+        ip_whitelist_enabled: ipEnabled,
+        ip_whitelist: ipList
+    };
+    if (newKeyVal && newKeyVal !== originalClientKey) {
+        payload.new_key = newKeyVal;
+    }
+
+    const res = await apiCall(`/api/v1/admin/keys/${originalClientKey}`, 'PUT', payload);
+    if (res) {
+        closeKeyDrawer();
+        quickNotify('密钥配置与网关限流策略已更新');
+        await loadAllData();
+    }
+}
+
+async function deleteClientKey(token) {
+    if (!confirm(`确定要彻底注销此客户端 API Key 吗？\\n此操作不可逆，下游系统将立即无法访问！`)) return;
+    const res = await apiCall(`/api/v1/admin/keys/${token}`, 'DELETE');
+    if (res) {
+        quickNotify('客户端 API Key 已注销');
+        await loadAllData();
+    }
+}
+
+// --- Channel Key & Schedule Operations ---
+function openAddChannelKeyModal(defaultChannel = 'hefeng') {
+    const modal = document.getElementById('addChannelKeyModal');
+    if (modal) {
+        const sel = document.getElementById('newChannelSelect');
+        if (sel) sel.value = defaultChannel;
+        document.getElementById('newChannelKeyInput').value = '';
+        document.getElementById('newChannelLimitInput').value = '2000';
+        document.getElementById('newChannelDescInput').value = '';
+        modal.style.display = 'flex';
+        document.getElementById('newChannelKeyInput').focus();
+    }
+}
+
+function closeChannelModal() {
+    const modal = document.getElementById('addChannelKeyModal');
+    if (modal) modal.style.display = 'none';
+}
+
+async function submitChannelKey() {
+    const chSel = document.getElementById('newChannelSelect');
+    const channelId = chSel.value;
+    const keyVal = document.getElementById('newChannelKeyInput').value.trim();
+    const limit = parseInt(document.getElementById('newChannelLimitInput').value) || 2000;
+    const desc = document.getElementById('newChannelDescInput').value.trim();
+
+    if (!keyVal) {
+        quickNotify('请输入渠道 API Key', true);
+        return;
+    }
+
+    const res = await apiCall(`/api/v1/admin/channels/${channelId}/keys`, 'POST', {
+        key: keyVal,
+        daily_limit: limit,
+        desc: desc
+    });
+
+    if (res) {
+        closeChannelModal();
+        quickNotify(`已为 [${channelId}] 注入新 API Key，并加入健康轮询池`);
+        await loadAllData();
+    }
+}
+
+async function deleteChannelKey(channelId, key) {
+    if (!confirm(`确定要从渠道 [${channelId}] 轮询池中移除该 Key 吗？`)) return;
+    const res = await apiCall(`/api/v1/admin/channels/${channelId}/keys`, 'DELETE', { key });
+    if (res) {
+        quickNotify('渠道 Key 已从轮询池注销');
+        await loadAllData();
+    }
+}
+
+async function unblockChannelKey(channelId, key) {
+    const res = await apiCall(`/api/v1/admin/channels/${channelId}/keys/invalid`, 'DELETE', { key });
+    if (res) {
+        quickNotify(`已解除渠道 [${channelId}] Key 的熔断状态，恢复参与轮询`);
+        await loadAllData();
+    }
+}
+
+async function toggleChannelKeyActive(checkbox, channelId, key) {
+    const newStatus = checkbox.checked ? 'active' : 'disabled';
+    const statusText = checkbox.closest('td').querySelector('.key-status-text');
+    
+    const res = await apiCall(`/api/v1/admin/channels/${channelId}/keys/status`, 'PUT', {
+        key: key,
+        status: newStatus
+    });
+
+    if (res) {
+        if (statusText) {
+            statusText.textContent = checkbox.checked ? '轮询中' : '已禁用';
+            statusText.style.color = checkbox.checked ? 'var(--accent-emerald)' : 'var(--text-muted)';
+        }
+        quickNotify(`渠道 Key 状态已更新为 [${newStatus}]`);
+    } else {
+        checkbox.checked = !checkbox.checked;
+    }
+}
+
+async function triggerManualUpdate(channelId) {
+    const res = await apiCall(`/api/v1/admin/channels/${channelId}/update`, 'POST');
+    if (res) {
+        quickNotify(`已触发渠道 [${channelId}] 异步全量抓取更新任务`);
+    }
+}
+
+// --- Celery Scheduler Modal & Operations ---
+let currentSchedChannelId = 'yiketianqi';
+let currentSchedChannelName = 'YIKETIANQI';
+
+function handleSchedModalToggleChange(isActive) {
+    const badge = document.getElementById('channelSchedModalActiveStatus');
+    if (!badge) return;
+    if (isActive) {
+        badge.className = 'status-badge status-healthy';
+        badge.innerHTML = '<span class="status-dot"></span> 运行中';
+    } else {
+        badge.className = 'status-badge status-warning';
+        badge.innerHTML = '<span class="status-dot" style="background: #f43f5e;"></span> 已暂停';
+    }
+}
+
+function getHumanReadableCron(rule) {
+    const parts = rule.trim().split(/\\s+/);
+    if (parts.length !== 5) return '';
+    const [min, hour, dom, mon, dow] = parts;
+    if (min === '*/15' && hour === '*' && dom === '*' && mon === '*' && dow === '*') return '每 15 分钟';
+    if (min === '*/30' && hour === '*' && dom === '*' && mon === '*' && dow === '*') return '每 30 分钟';
+    if (min === '0' && hour === '*' && dom === '*' && mon === '*' && dow === '*') return '每小时整点';
+    if (min.startsWith('*/') && hour === '*' && dom === '*' && mon === '*' && dow === '*') return `每 ${min.replace('*/', '')} 分钟`;
+    if (dom === '*' && mon === '*' && dow === '*') {
+        const pad = n => n.length === 1 ? '0' + n : n;
+        if (/^\\d+$/.test(min) && /^\\d+$/.test(hour)) {
+            return `每天 ${pad(hour)}:${pad(min)}`;
+        }
+    }
+    return '';
+}
+
+function updateCronRulePreview(cronStr) {
+    const container = document.getElementById('channelSchedRulePills');
+    const countBadge = document.getElementById('channelSchedRuleCountBadge');
+    if (!container) return;
+    container.innerHTML = '';
+    if (!cronStr || !cronStr.trim()) {
+        container.innerHTML = '<span style="font-size: 11px; color: var(--text-muted);">暂无配置任何调度规则</span>';
+        if (countBadge) countBadge.textContent = '已解析 0 条';
+        return;
+    }
+    const rules = cronStr.split(/[\\n,]+/).map(s => s.trim()).filter(Boolean);
+    if (countBadge) countBadge.textContent = `已解析 ${rules.length} 条`;
+
+    rules.forEach((rule, idx) => {
+        const tag = document.createElement('div');
+        tag.className = 'cron-rule-tag';
+        const humanDesc = getHumanReadableCron(rule);
+        let humanHtml = '';
+        if (humanDesc) {
+            humanHtml = `<span class="rule-human-time">${humanDesc}</span>`;
+        }
+        tag.innerHTML = `<span style="color: var(--text-muted); font-size: 10px;">#${idx+1}</span><span>${rule}</span>${humanHtml}`;
+        container.appendChild(tag);
+    });
+}
+
+function updateDelayRangeLabel() {
+    const minEl = document.getElementById('channelSchedWaitMinInput');
+    const maxEl = document.getElementById('channelSchedDelayInput');
+    const labelEl = document.getElementById('channelSchedDelayLabel');
+    if (minEl && maxEl && labelEl) {
+        labelEl.textContent = `${minEl.value || 0} ~ ${maxEl.value || 0} 秒`;
+    }
+}
+
+function openChannelScheduleModal(channelId, channelName, defaultRules, isActive, delay, waitMin = 1) {
+    currentSchedChannelId = channelId;
+    currentSchedChannelName = channelName;
+
+    // Find latest channel config from appState if available
+    const foundCh = appState.channels.find(c => c._id === channelId);
+    let finalRules = defaultRules;
+    let finalActive = isActive;
+    let finalWaitMin = waitMin;
+    let finalDelay = delay;
+
+    if (foundCh) {
+        finalRules = foundCh.cron || defaultRules;
+        finalActive = foundCh.is_active !== false;
+        finalWaitMin = foundCh.wait_min !== undefined ? foundCh.wait_min : waitMin;
+        finalDelay = foundCh.wait_max !== undefined ? foundCh.wait_max : (delay || 10);
+    }
+
+    const badgeEl = document.getElementById('channelSchedModalBadge');
+    if (badgeEl) badgeEl.textContent = channelName.toUpperCase();
+
+    const toggle = document.getElementById('channelSchedActiveToggle');
+    if (toggle) {
+        toggle.checked = finalActive;
+        handleSchedModalToggleChange(finalActive);
+    }
+
+    let formattedRules = '';
+    if (Array.isArray(finalRules)) {
+        formattedRules = finalRules.join(',\n');
+    } else if (typeof finalRules === 'string') {
+        formattedRules = finalRules.split(/[\n,]+/).map(s => s.trim()).filter(Boolean).join(',\n');
+    }
+
+    document.getElementById('channelSchedCronInput').value = formattedRules;
+    const waitMinInput = document.getElementById('channelSchedWaitMinInput');
+    if (waitMinInput) waitMinInput.value = finalWaitMin;
+    document.getElementById('channelSchedDelayInput').value = finalDelay || 10;
+    updateDelayRangeLabel();
+    updateCronRulePreview(formattedRules);
+    document.getElementById('channelScheduleModal').style.display = 'flex';
+    lucide.createIcons();
+}
+
+function closeChannelScheduleModal() {
+    document.getElementById('channelScheduleModal').style.display = 'none';
+}
+
+function appendChannelCronPreset(presetCron) {
+    const input = document.getElementById('channelSchedCronInput');
+    let current = input.value.trim();
+    if (current) {
+        current += ',\n' + presetCron;
+    } else {
+        current = presetCron;
+    }
+    input.value = current;
+    updateCronRulePreview(current);
+    quickNotify(`已添加预设规则: ${presetCron}`);
+}
+
+async function saveChannelScheduleModal() {
+    const input = document.getElementById('channelSchedCronInput');
+    const isActive = document.getElementById('channelSchedActiveToggle').checked;
+    const waitMinEl = document.getElementById('channelSchedWaitMinInput');
+    const waitMin = waitMinEl ? (parseFloat(waitMinEl.value) || 0) : 1;
+    const delay = parseFloat(document.getElementById('channelSchedDelayInput').value) || 0;
+    if (waitMin < 0 || delay < 0 || waitMin > delay) {
+        quickNotify('抖动区间无效：最小延时不能小于 0 且不能大于最大延时', true);
+        return;
+    }
+
+    const rules = input.value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+    const cronPayload = rules.join(',');
+
+    const res = await apiCall(`/api/v1/admin/channels/${currentSchedChannelId}/schedule`, 'PUT', {
+        cron: cronPayload,
+        is_active: isActive,
+        wait_min: waitMin,
+        wait_max: delay
+    });
+
+    if (res) {
+        closeChannelScheduleModal();
+        quickNotify(`已保存 [${currentSchedChannelName}] 调度规则 (${rules.length} 条)，Celery Beat 已热重载`);
+        await loadAllData();
+    }
+}
+
+async function toggleChannelSchedActive(channelId, checkbox) {
+    const res = await apiCall(`/api/v1/admin/channels/${channelId}/schedule`, 'PUT', {
+        is_active: checkbox.checked
+    });
+    if (res) {
+        quickNotify(`渠道 [${channelId}] Celery 定时采集已${checkbox.checked ? '开启' : '暂停'}`);
+        await loadAllData();
+    } else {
+        checkbox.checked = !checkbox.checked;
+    }
+}
+
+// --- Playground Request Builder ---
+let playRouteMode = 'path';
+let currentPlayCity = '上海';
+
+function handlePlayKeyChange(val) {
+    const customInput = document.getElementById('playKeyCustomInput');
+    if (val === 'custom') {
+        customInput.style.display = 'block';
+        customInput.focus();
+    } else {
+        customInput.style.display = 'none';
+    }
+    quickNotify('已切换沙盒 Header: X-API-Key 凭证');
+}
+
+function filterPlaygroundCities(query) {
+    const q = query.trim().toLowerCase();
+    const chips = document.querySelectorAll('#playgroundCityChips .city-chip-btn');
+    chips.forEach(chip => {
+        const city = chip.getAttribute('data-city').toLowerCase();
+        const pinyin = chip.getAttribute('data-pinyin').toLowerCase();
+        if (!q || city.includes(q) || pinyin.includes(q)) {
+            chip.style.display = 'inline-block';
+        } else {
+            chip.style.display = 'none';
+        }
+    });
+}
+
+function selectPlayCity(city, btn) {
+    currentPlayCity = city;
+    document.querySelectorAll('#playgroundCityChips .city-chip-btn').forEach(b => b.classList.remove('active'));
+    if (btn) btn.classList.add('active');
+    updatePlayRoute();
+    quickNotify(`已填入预设城市: ${city}`);
+}
+
+function switchRouteParamMode(mode) {
+    playRouteMode = mode;
+    const pathBtn = document.getElementById('routeModePathBtn');
+    const queryBtn = document.getElementById('routeModeQueryBtn');
+    if (mode === 'path') {
+        pathBtn.style.background = 'rgba(59,130,246,0.15)';
+        pathBtn.style.color = 'var(--accent-cyan)';
+        queryBtn.style.background = 'transparent';
+        queryBtn.style.color = 'var(--text-secondary)';
+    } else {
+        queryBtn.style.background = 'rgba(59,130,246,0.15)';
+        queryBtn.style.color = 'var(--accent-cyan)';
+        pathBtn.style.background = 'transparent';
+        pathBtn.style.color = 'var(--text-secondary)';
+    }
+    updatePlayRoute();
+}
+
+function updatePlayRoute() {
+    const routeInput = document.getElementById('playRouteInput');
+    if (playRouteMode === 'path') {
+        routeInput.value = `/api/v1/weather/${currentPlayCity}`;
+    } else {
+        routeInput.value = `/api/v1/weather?city=${currentPlayCity}`;
+    }
+}
+
+async function executePlaygroundRequest() {
+    const routeInput = document.getElementById('playRouteInput');
+    const keySelect = document.getElementById('playKeySelect');
+    let apiKey = keySelect.value;
+    if (apiKey === 'custom') {
+        apiKey = document.getElementById('playKeyCustomInput').value.trim();
+    }
+
+    const latencyTag = document.getElementById('playLatencyTag');
+    const viewer = document.getElementById('playgroundJsonViewer');
+
+    if (!apiKey) {
+        quickNotify('请选择或输入有效的 X-API-Key', true);
+        return;
+    }
+
+    latencyTag.textContent = '请求中...';
+    latencyTag.style.color = 'var(--accent-amber)';
+
+    const startTime = performance.now();
+    try {
+        const res = await fetch(routeInput.value, {
+            headers: { 'X-API-Key': apiKey }
+        });
+        const endTime = performance.now();
+        const latency = Math.round(endTime - startTime);
+
+        const data = await res.json();
+        viewer.textContent = JSON.stringify(data, null, 2);
+
+        if (res.ok) {
+            latencyTag.textContent = `${res.status} OK · ${latency}ms`;
+            latencyTag.style.color = 'var(--accent-emerald)';
+            quickNotify(`沙盒联调成功: ${latency}ms 返回气象报文`);
+        } else {
+            latencyTag.textContent = `${res.status} ${res.statusText} · ${latency}ms`;
+            latencyTag.style.color = 'var(--accent-rose)';
+            quickNotify(`请求失败: ${data.detail || res.statusText}`, true);
+        }
+    } catch (err) {
+        const endTime = performance.now();
+        const latency = Math.round(endTime - startTime);
+        latencyTag.textContent = `网络错误 · ${latency}ms`;
+        latencyTag.style.color = 'var(--accent-rose)';
+        viewer.textContent = JSON.stringify({ error: err.message }, null, 2);
+        quickNotify('网络连接中断或跨域错误', true);
+    }
+}
+
+// --- Insights Cross-Check Tab (Canvas & City Filter & Real Data) ---
+let currentActiveCity = '北京';
+
+function getWeatherIconName(condText) {
+    if (!condText) return 'sun';
+    const t = condText.toLowerCase();
+    if (t.includes('雷')) return 'cloud-lightning';
+    if (t.includes('雨')) return 'cloud-rain';
+    if (t.includes('雪')) return 'cloud-snow';
+    if (t.includes('阴')) return 'cloud';
+    if (t.includes('多云')) return 'cloud-sun';
+    return 'sun';
+}
+
+async function loadInsightCities() {
+    const wrap = document.getElementById('cityListWrap');
+    if (!wrap) return;
+
+    try {
+        const res = await apiCall('/api/v1/admin/insights/cities');
+        if (res && res.data && Array.isArray(res.data) && res.data.length > 0) {
+            wrap.innerHTML = res.data.map(c => {
+                const isActive = (c.name === currentActiveCity || c.display_name === currentActiveCity);
                 return `
-                                <tr>
-                                    <td>
-                                        <div class="key-code" title="${k.key}" style="font-family: monospace; color: #e2e8f0;">${k.key.slice(0, 10)}...</div>
-                                        <div class="key-desc" style="font-size: 0.8rem; color: var(--text-muted);">${k.desc || '-'}</div>
-                                    </td>
-                                    <td>
-                                        <span class="badge ${k.status === 'active' ? 'badge-success' : 'badge-warning'}">${k.status}</span>
-                                    </td>
-                                    <td>${k.daily_limit}</td>
-                                    <td>${statsStr || '-'}</td>
-                                    <td>
-                                        <button class="btn-icon-only danger" onclick="removeChannelKey('${c._id}', '${k.key}')" title="删除">
-                                            <i data-lucide="trash-2" style="width: 16px;"></i>
-                                        </button>
-                                    </td>
-                                </tr>
-                                `;
-            }).join('')}
-                            ${keys.length === 0 ? '<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--text-muted)">暂无 Key 配置</td></tr>' : ''}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        `}).join('');
+                <button class="city-pick-item ${isActive ? 'active' : ''}" data-city="${c.name}" onclick="selectInsightCity('${c.name}', '${c.adcode}', this)">
+                    <div>
+                        <div style="font-weight: 600; color: #fff;">${c.display_name || c.name + '市'}</div>
+                        <div style="font-size: 11px; color: var(--text-muted); font-family: var(--font-mono);">${c.adcode} · ${c.sync_channels || 3} 渠道同步</div>
+                    </div>
+                    <div style="text-align: right;">
+                        <span style="font-family: var(--font-mono); font-weight: 600; color: var(--accent-cyan);">${c.temp}°C</span>
+                        <div style="font-size: 10px; color: var(--text-muted);">${c.text || '晴'}</div>
+                    </div>
+                </button>
+                `;
+            }).join('');
+        }
+    } catch (err) {
+        console.warn('Failed to load insight cities from API, keeping current list:', err);
+    }
+}
 
+async function selectInsightCity(cityName, adcode, btn) {
+    currentActiveCity = cityName;
+    document.querySelectorAll('.city-pick-item').forEach(b => {
+        if (b === btn || b.dataset.city === cityName || b.textContent.includes(cityName)) {
+            b.classList.add('active');
+        } else {
+            b.classList.remove('active');
+        }
+    });
+
+    await loadInsightCityWeather(cityName, false);
+}
+
+function searchOrSelectCity(query) {
+    const q = (query || '').trim();
+    if (!q) return;
+
+    // Check if there is an exact or prefix match in the DOM
+    const items = document.querySelectorAll('.city-pick-item');
+    for (let item of items) {
+        if (item.textContent.includes(q)) {
+            item.click();
+            return;
+        }
+    }
+
+    // Direct fetch custom city
+    selectInsightCity(q, '', null);
+}
+
+async function loadInsightCityWeather(cityName, forceRefresh = false) {
+    const refreshBtn = document.getElementById('btnForceInsightRefresh');
+    if (refreshBtn && forceRefresh) {
+        refreshBtn.disabled = true;
+        refreshBtn.innerHTML = '<i data-lucide="loader-2" class="spin-icon" style="width: 13px; height: 13px;"></i><span>全源并发强刷中...</span>';
         lucide.createIcons();
     }
 
-    // Schedule Modal Logic
-    const editScheduleModal = document.getElementById('editScheduleModal');
-    const editScheduleTitle = document.getElementById('editScheduleTitle');
-    const editScheduleChannelName = document.getElementById('editScheduleChannelName');
-    const editScheduleEnabled = document.getElementById('editScheduleEnabled');
-    const editScheduleCron = document.getElementById('editScheduleCron');
-    const editScheduleDelay = document.getElementById('editScheduleDelay');
-    const submitEditSchedule = document.getElementById('submitEditSchedule');
+    try {
+        const res = await apiCall(`/api/v1/admin/insights/weather?city=${encodeURIComponent(cityName)}&force_refresh=${forceRefresh}`);
+        if (res && res.data) {
+            const d = res.data;
+            appState.insightWeather = d;
 
-    window.openEditScheduleModal = (channel, cron, isActive, randomDelay) => {
-        editScheduleChannelName.value = channel;
-        editScheduleTitle.textContent = `配置 [${channel.toUpperCase()}] 定时调度`;
-        editScheduleCron.value = cron || '*/30 * * * *';
-        editScheduleEnabled.checked = isActive !== false;
-        editScheduleDelay.value = randomDelay !== undefined ? randomDelay : 10;
-        editScheduleModal.style.display = 'flex';
-    };
+            // 1. Update Hero Realtime Card
+            const cityTag = document.getElementById('currentCityTag');
+            if (cityTag) cityTag.textContent = `${d.city} (${d.adcode || ''}) · 今日多源融合实况`;
 
-    document.querySelectorAll('#editScheduleModal .preset-chip').forEach(chip => {
-        chip.onclick = () => {
-            const cron = chip.getAttribute('data-cron');
-            if (cron) {
-                editScheduleCron.value = cron;
+            const tempEl = document.getElementById('detailNowTemp');
+            if (tempEl) tempEl.textContent = d.now.temperature !== null && d.now.temperature !== undefined ? `${Math.round(d.now.temperature)}°` : '--°';
+
+            const condEl = document.getElementById('detailNowCond');
+            if (condEl) {
+                const iconName = getWeatherIconName(d.now.text);
+                condEl.innerHTML = `
+                    <i data-lucide="${iconName}" style="width: 16px; height: 16px; color: var(--accent-amber);"></i>
+                    <span>${d.now.text || '暂无'} · ${d.now.wind_dir || '-'} ${d.now.wind_scale || ''}</span>
+                `;
             }
-        };
-    });
 
-    submitEditSchedule.onclick = async () => {
-        const channel = editScheduleChannelName.value;
-        const cron = editScheduleCron.value.trim();
-        const isActive = editScheduleEnabled.checked;
-        const randomDelay = parseInt(editScheduleDelay.value) || 0;
+            const extraEl = document.getElementById('detailNowExtra');
+            if (extraEl) {
+                const aqiText = d.now.air_quality
+                    ? `${d.now.air_quality.category} (AQI ${d.now.air_quality.aqi})`
+                    : '暂未采集';
+                const humText = d.now.humidity !== null && d.now.humidity !== undefined ? `${d.now.humidity}%` : '--';
+                const srcText = d.now.source ? ` · 主采源: ${d.now.source}` : '';
+                extraEl.innerHTML = `空气质量: <strong style="color: ${d.now.air_quality ? 'var(--accent-emerald)' : 'var(--text-muted)'};">${aqiText}</strong> · 湿度 ${humText}${srcText}`;
+            }
 
-        if (!cron) return alert('请输入 Cron 表达式');
+            // 2. Render Chart
+            renderCompareChart(d);
 
-        const payload = {
-            cron: cron,
-            is_active: isActive,
-            random_delay: randomDelay
-        };
+            // 3. Render Table
+            renderTableBody(d.comparison_table || []);
 
-        const res = await apiCall(`/api/v1/admin/channels/${encodeURIComponent(channel)}/schedule`, 'PUT', payload);
-        if (!res) return;
+            // 4. Render Lifestyle
+            renderLifestyleCards(d.indices || []);
 
-        editScheduleModal.style.display = 'none';
-        showToast(`[${channel.toUpperCase()}] 定时调度已更新并在后台动态生效！`);
-        loadChannels();
-    };
+            lucide.createIcons();
 
-    window.openAddChannelKey = (channel) => {
-        currentChannel = channel;
-        newChannelKey.value = '';
-        newChannelLimit.value = '2000';
-        newChannelDesc.value = '';
-        addChannelKeyModal.style.display = 'flex';
-    };
-
-    window.removeChannelKey = async (channel, key) => {
-        if (!confirm('确定要移除该 Key 吗？')) return;
-        await apiCall(`/api/v1/admin/channels/${channel}/keys`, 'DELETE', { key });
-        showToast('Key 已移除');
-        loadChannels();
-    };
-
-    window.triggerChannelUpdate = async (channel) => {
-        if (!confirm(`确定要立即触发 [${channel}] 的全量更新吗？\n这将在后台启动异步任务。`)) return;
-
-        const res = await apiCall(`/api/v1/admin/channels/${channel}/update`, 'POST');
-        if (res && res.status === 'triggered') {
-            showToast('更新任务已触发');
-        } else {
-            showToast('触发失败，请查看日志', 'error');
+            if (forceRefresh) {
+                quickNotify(`已完成 ${cityName} 全源强制并发拉取与异构聚合核验`);
+            } else {
+                quickNotify(`已加载 ${cityName} 多源气象数据`);
+            }
+            return;
         }
-    };
+    } catch (err) {
+        console.error('Failed to fetch insight weather:', err);
+    } finally {
+        if (refreshBtn) {
+            refreshBtn.disabled = false;
+            refreshBtn.innerHTML = '<i data-lucide="rotate-cw" style="width: 13px; height: 13px;"></i><span>现场发起全源强制聚合</span>';
+            lucide.createIcons();
+        }
+    }
 
-    submitAddChannelKey.onclick = async () => {
-        const key = newChannelKey.value.trim();
-        const limit = parseInt(newChannelLimit.value);
-        const desc = newChannelDesc.value.trim();
+    // Fallback to local cached preset if API is unreachable
+    const fallback = weatherDatabase[cityName] || weatherDatabase['北京'];
+    if (fallback) {
+        document.getElementById('currentCityTag').textContent = `${cityName} (${fallback.code}) · 今日融合实况 (预置)`;
+        document.getElementById('detailNowTemp').textContent = fallback.temp;
+        document.getElementById('detailNowCond').querySelector('span').textContent = fallback.cond;
+        renderTableBody(fallback.table);
+        renderCompareChart(fallback);
+        quickNotify(`已加载 ${cityName} 离线报文`);
+    }
+}
 
-        if (!key) return alert('请输入 Key');
+function renderTableBody(tableRows) {
+    const tbody = document.getElementById('comparisonTableBody');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+    tableRows.forEach(row => {
+        const tr = document.createElement('tr');
+        const ok = (row.is_ok !== undefined ? row.is_ok : row.ok);
+        const diffLabel = row.diff_text || row.diff || '一致';
+        const hfVal = row.hefeng || row.hf || '-';
+        const bdVal = row.baidu || row.bd || '-';
+        const ykVal = row.yiketianqi || row.yitian || row.yike || row.yk || '-';
 
-        await apiCall(`/api/v1/admin/channels/${currentChannel}/keys`, 'POST', {
-            key,
-            daily_limit: limit,
-            desc
+        tr.innerHTML = `
+            <td style="font-weight: 600; color: #fff;">${row.date}</td>
+            <td><span style="font-family: var(--font-mono); font-size: 11.5px;">${hfVal}</span></td>
+            <td><span style="font-family: var(--font-mono); font-size: 11.5px;">${bdVal}</span></td>
+            <td><span style="font-family: var(--font-mono); font-size: 11.5px;">${ykVal}</span></td>
+            <td><span class="delta-chip ${ok ? 'delta-ok' : 'delta-warn'}">${diffLabel}</span></td>
+        `;
+        tbody.appendChild(tr);
+    });
+}
+
+function renderLifestyleCards(indices) {
+    const container = document.getElementById('lifestyleCardsRow');
+    if (!container) return;
+    if (!Array.isArray(indices) || indices.length === 0) {
+        container.innerHTML = '<div style="grid-column: 1 / -1; color: var(--text-muted); font-size: 12px; padding: 12px;">当前启用数据源暂未返回生活指数</div>';
+        return;
+    }
+
+    container.innerHTML = indices.map(idx => `
+        <div style="background: var(--bg-subtle); border: 1px solid var(--border-base); border-radius: var(--radius-sm); padding: 12px;">
+            <div style="font-size: 11px; color: var(--text-muted);">${idx.name}</div>
+            <div style="font-size: 14px; font-weight: 600; color: #fff; margin: 4px 0;">${idx.level || '适宜'}</div>
+            <div style="font-size: 11px; color: var(--text-secondary);">${idx.desc || '-'}</div>
+        </div>
+    `).join('');
+}
+
+function renderCompareChart(customData) {
+    const canvas = document.getElementById('weatherCompareChart');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+
+    if (rect.width === 0 || rect.height === 0) return;
+
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    ctx.scale(dpr, dpr);
+
+    const w = rect.width;
+    const h = rect.height;
+    const pad = { top: 25, right: 25, bottom: 25, left: 30 };
+
+    ctx.clearRect(0, 0, w, h);
+
+    const data = customData || appState.insightWeather || weatherDatabase[currentActiveCity] || weatherDatabase['北京'];
+    
+    // Extract temperature curves
+    let hfTemps = [];
+    let bdTemps = [];
+    let ykTemps = [];
+    let days = [];
+
+    if (data.channel_temps) {
+        hfTemps = data.channel_temps.hefeng || [];
+        bdTemps = data.channel_temps.baidu || [];
+        ykTemps = data.channel_temps.yiketianqi || data.channel_temps.yitian || data.channel_temps.yike || [];
+        days = (data.days || []).map(d => {
+            const match = d.match(/^[^\s(]+/);
+            return match ? match[0] : d;
         });
-        addChannelKeyModal.style.display = 'none';
-        showToast('渠道 Key 添加成功');
-        loadChannels();
-    };
+    } else {
+        hfTemps = data.hfTemps || [];
+        bdTemps = data.bdTemps || [];
+        ykTemps = data.ykTemps || [];
+        days = data.days || ['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7'];
+    }
 
-    // --- Common Modal Logic ---
-    // Handle close button click
-    document.querySelectorAll('.close-btn').forEach(btn => {
-        btn.onclick = function () {
-            const modal = this.closest('.modal');
-            modal.style.display = 'none';
-        }
+    const allTemps = [...hfTemps, ...bdTemps, ...ykTemps].filter(v => typeof v === 'number' && !isNaN(v));
+    if (allTemps.length === 0) {
+        allTemps.push(15, 25);
+    }
+    const minT = Math.min(...allTemps) - 2;
+    const maxT = Math.max(...allTemps) + 2;
+
+    const daysCount = Math.max(days.length, 2);
+    const getX = i => pad.left + (i / (daysCount - 1)) * (w - pad.left - pad.right);
+    const getY = val => pad.top + (1 - (val - minT) / (maxT - minT)) * (h - pad.top - pad.bottom);
+
+    // Grid lines
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.lineWidth = 1;
+    const step = Math.max(2, Math.round((maxT - minT) / 4));
+    for (let t = Math.floor(minT); t <= Math.ceil(maxT); t += step) {
+        const y = getY(t);
+        ctx.beginPath();
+        ctx.moveTo(pad.left, y);
+        ctx.lineTo(w - pad.right, y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#64748b';
+        ctx.font = '10px "JetBrains Mono"';
+        ctx.textAlign = 'right';
+        ctx.fillText(`${t}°`, pad.left - 6, y + 3);
+    }
+
+    // X-axis days
+    ctx.textAlign = 'center';
+    days.forEach((day, i) => {
+        const x = getX(i);
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '11px "Inter"';
+        ctx.fillText(day, x, h - 6);
     });
 
-    window.onclick = (event) => {
-        if (event.target.classList.contains('modal') && event.target.id !== 'loginModal') {
-            event.target.style.display = 'none';
+    function drawLine(temps, color) {
+        if (!temps || temps.length === 0) return;
+        ctx.beginPath();
+        let started = false;
+        let prevX = 0;
+        let prevY = 0;
+        for (let i = 0; i < temps.length; i++) {
+            const val = temps[i];
+            if (typeof val !== 'number' || isNaN(val)) continue;
+            const x = getX(i);
+            const y = getY(val);
+            if (!started) {
+                ctx.moveTo(x, y);
+                started = true;
+            } else {
+                ctx.bezierCurveTo(prevX + (x - prevX) / 2, prevY, prevX + (x - prevX) / 2, y, x, y);
+            }
+            prevX = x;
+            prevY = y;
         }
-    };
+        if (!started) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
 
-    // Init
-    checkAuth();
+        temps.forEach((val, i) => {
+            if (typeof val !== 'number' || isNaN(val)) return;
+            const x = getX(i);
+            const y = getY(val);
+            ctx.beginPath();
+            ctx.arc(x, y, 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#0e1015';
+            ctx.fill();
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+        });
+    }
+
+    drawLine(hfTemps, '#38bdf8');
+    drawLine(bdTemps, '#10b981');
+    drawLine(ykTemps, '#f59e0b');
+}
+
+function filterCityList(query) {
+    const q = query.trim().toLowerCase();
+    const items = document.querySelectorAll('.city-pick-item');
+    items.forEach(item => {
+        const text = item.textContent.toLowerCase();
+        item.style.display = text.includes(q) ? 'flex' : 'none';
+    });
+}
+
+async function forceRefreshCurrentCity() {
+    await loadInsightCityWeather(currentActiveCity, true);
+}
+
+// Global manual refresh
+function manualGlobalRefresh() {
+    quickNotify('所有网关状态、Redis 缓存与渠道连接已刷新');
+    loadAllData();
+}
+
+// --- Command Palette (Cmd+K) ---
+function openCmdPalette() {
+    document.getElementById('cmdPalette').style.display = 'flex';
+    document.getElementById('cmdInputBox').focus();
+}
+
+function closeCmdPalette() {
+    document.getElementById('cmdPalette').style.display = 'none';
+}
+
+function handlePaletteClick(e) {
+    if (e.target.id === 'cmdPalette') closeCmdPalette();
+}
+
+window.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        openCmdPalette();
+    }
+    if (e.key === 'Escape') {
+        closeCmdPalette();
+        closeKeyDrawer();
+        closeChannelModal();
+        closeAddClientModal();
+        closeChannelScheduleModal();
+    }
+});
+
+function runCmdAction(action) {
+    closeCmdPalette();
+    if (action === 'jump-insights-beijing') {
+        switchNavTab('insights', document.querySelectorAll('.nav-item')[1]);
+        selectInsightCity('北京', '110000', document.querySelectorAll('.city-pick-item')[0]);
+    } else if (action === 'jump-insights-shanghai') {
+        switchNavTab('insights', document.querySelectorAll('.nav-item')[1]);
+        selectInsightCity('上海', '310000', document.querySelectorAll('.city-pick-item')[1]);
+    } else if (action === 'open-new-client-modal') {
+        openAddClientModal();
+    } else if (action === 'jump-scheduler') {
+        switchNavTab('scheduler', document.querySelectorAll('.nav-item')[4]);
+    } else if (action === 'jump-playground') {
+        switchNavTab('playground', document.querySelectorAll('.nav-item')[5]);
+    }
+}
+
+function filterCmdList(val) {
+    const q = val.trim().toLowerCase();
+    const entries = document.querySelectorAll('.cmd-entry');
+    entries.forEach(e => {
+        e.style.display = e.textContent.toLowerCase().includes(q) ? 'flex' : 'none';
+    });
+}
+
+// Copy utility
+function copyToClipboard(text) {
+    navigator.clipboard.writeText(text).then(() => {
+        quickNotify('密钥凭据已成功复制到剪贴板');
+    }).catch(() => {
+        prompt('请手动复制:', text);
+    });
+}
+
+window.addEventListener('resize', () => {
+    if (appState.currentTab === 'insights') renderCompareChart();
+});
+
+// --- App Bootstrapping ---
+document.addEventListener('DOMContentLoaded', async () => {
+    const token = localStorage.getItem('adminToken');
+    if (!token) {
+        localStorage.removeItem('adminKey');
+        showLoginModal();
+        renderTableBody(weatherDatabase['北京'].table);
+        setTimeout(renderCompareChart, 100);
+    } else {
+        try {
+            const res = await fetch('/api/v1/admin/session', {
+                method: 'GET',
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            if (res.ok) {
+                hideLoginModal();
+                await loadAllData();
+            } else {
+                localStorage.removeItem('adminToken');
+                showLoginModal();
+                renderTableBody(weatherDatabase['北京'].table);
+                setTimeout(renderCompareChart, 100);
+            }
+        } catch(e) {
+            showLoginModal();
+            renderTableBody(weatherDatabase['北京'].table);
+            setTimeout(renderCompareChart, 100);
+        }
+    }
 });

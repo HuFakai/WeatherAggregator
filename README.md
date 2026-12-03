@@ -242,8 +242,8 @@ REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 REDIS_PASS=your_redis_password
 
-# 管理后台登录超级密钥
-ADMIN_LOGIN_KEY=sk-snkjcx970506
+# 管理后台登录超级密钥 (生产环境请务必使用高强度随机密钥)
+ADMIN_LOGIN_KEY=your_secure_admin_key
 ```
 
 ---

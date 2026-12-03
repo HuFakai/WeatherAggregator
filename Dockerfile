@@ -28,5 +28,9 @@ RUN mkdir -p logs
 # Expose port (can be overridden by WEB_PORT env var)
 EXPOSE ${WEB_PORT}
 
+# Container healthcheck
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import os, urllib.request; port = os.getenv('WEB_PORT', '18050'); urllib.request.urlopen('http://127.0.0.1:' + port + '/health', timeout=3)"]
+
 # Default command (can be overridden in docker-compose)
 CMD uvicorn app.main:app --host 0.0.0.0 --port ${WEB_PORT}

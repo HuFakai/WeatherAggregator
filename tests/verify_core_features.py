@@ -1,9 +1,13 @@
 import requests
 import time
 import sys
+import os
 
-BASE_URL = "http://127.0.0.1:18050"
-ADMIN_KEY = "sk-snkjcx970506"  # Updated from .env
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from app.core.config import settings
+
+BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:18050")
+ADMIN_KEY = os.getenv("ADMIN_KEY", settings.ADMIN_LOGIN_KEY)
 TEST_CLIENT_KEY_NAME = "Test_Verification_Key"
 
 def log(msg, status="INFO"):

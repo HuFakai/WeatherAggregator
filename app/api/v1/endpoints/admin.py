@@ -1,77 +1,41 @@
-from fastapi import APIRouter, HTTPException, Depends, Header, Body, BackgroundTasks
-from typing import List, Dict, Optional
-from app.core.db import db_manager
-from app.core.config import settings
-from app.core.client_key_manager import client_key_manager
-from app.models.client_key import ClientKey
-from pydantic import BaseModel
 import datetime
+import re
+from typing import Dict, List, Optional
+
+import anyio
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
+from pydantic import BaseModel
+
+from app.core.client_key_manager import client_key_manager
+from app.core.db import db_manager
+from app.core.logger import logger
+from app.core.security import (
+    check_login_rate_limit,
+    clear_login_failures,
+    create_admin_token,
+    extract_client_ip,
+    record_login_failure,
+    revoke_admin_token,
+    verify_admin_secret,
+    verify_admin_token,
+)
 from app.core.timezone import get_beijing_date
+from app.models.client_key import ClientKey
+from app.services.weather_service import (
+    CHANNEL_PRIORITY,
+    build_insight_weather_payload,
+    fetch_and_aggregate_city,
+    resolve_channel_series,
+)
 
 router = APIRouter()
 
 
-# Pydantic Models
 class KeyAddRequest(BaseModel):
     key: str
     daily_limit: int = 2000
     desc: str = ""
 
-# Admin Auth Dependency
-async def verify_admin_access(x_admin_key: str = Header(..., alias="X-Admin-Key")):
-    if x_admin_key != settings.ADMIN_LOGIN_KEY:
-        raise HTTPException(status_code=403, detail="Invalid Admin Key")
-    return x_admin_key
-
-@router.post("/login")
-async def admin_login(key: str = Body(..., embed=True)):
-    """
-    验证管理密钥 (用于前端登录检查)
-    """
-    if key != settings.ADMIN_LOGIN_KEY:
-        raise HTTPException(status_code=403, detail="Invalid Key")
-    return {"status": "ok"}
-
-@router.get("/keys", response_model=List[Dict])
-async def list_client_keys(admin_auth: str = Depends(verify_admin_access)):
-    """
-    获取所有客户端密钥及其统计信息
-    """
-    keys = client_key_manager.list_keys()
-    result = []
-    for k in keys:
-        stats = client_key_manager.get_stats(k.key)
-        # 计算总调用量 (7天)
-        total_usage = sum(stats.values())
-        
-        key_data = k.model_dump()
-        key_data["stats"] = stats
-        key_data["total_usage_7d"] = total_usage
-        result.append(key_data)
-    return result
-
-@router.post("/keys", response_model=ClientKey)
-async def create_client_key(
-    name: str = Body(..., embed=True),
-    admin_auth: str = Depends(verify_admin_access)
-):
-    """
-    创建新的客户端密钥
-    """
-    return client_key_manager.create_key(name)
-
-@router.delete("/keys/{key}")
-async def delete_client_key(
-    key: str,
-    admin_auth: str = Depends(verify_admin_access)
-):
-    """
-    删除客户端密钥
-    """
-    success = client_key_manager.delete_key(key)
-    if not success:
-        raise HTTPException(status_code=404, detail="Key not found")
-    return {"status": "deleted"}
 
 class KeyUpdateRequest(BaseModel):
     new_key: Optional[str] = None
@@ -79,14 +43,162 @@ class KeyUpdateRequest(BaseModel):
     ip_whitelist: Optional[List[str]] = None
     qpm_limit: Optional[int] = None
 
+
+class ChannelKeyStatusUpdateRequest(BaseModel):
+    key: str
+    status: str  # "active" or "disabled"
+
+
+class ChannelScheduleUpdateRequest(BaseModel):
+    cron: Optional[str] = None
+    is_active: Optional[bool] = None
+    wait_min: Optional[float] = None
+    wait_max: Optional[float] = None
+
+
+def _extract_bearer_token(authorization: Optional[str], x_admin_token: Optional[str]) -> Optional[str]:
+    if x_admin_token:
+        return x_admin_token.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return None
+
+
+async def verify_admin_access(
+    x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+):
+    token = _extract_bearer_token(authorization, x_admin_token)
+    if token:
+        try:
+            redis_client = db_manager.get_redis()
+        except Exception:
+            redis_client = None
+        payload = await anyio.to_thread.run_sync(verify_admin_token, token, redis_client)
+        if payload:
+            return payload.get("sub", "admin")
+        raise HTTPException(status_code=403, detail="Invalid or expired Admin Token")
+
+    if x_admin_key and verify_admin_secret(x_admin_key):
+        return "admin_key"
+
+    raise HTTPException(status_code=403, detail="Invalid Admin Key")
+
+
+@router.post("/login")
+async def admin_login(request: Request, key: str = Body(..., embed=True)):
+    """
+    验证管理密钥并签发服务端 Session/JWT Token (带常量时间比对与防爆破限流)
+    """
+    client_ip = extract_client_ip(request)
+
+    def _check_and_issue():
+        try:
+            redis_client = db_manager.get_redis()
+        except Exception:
+            redis_client = None
+
+        allowed, retry_after = check_login_rate_limit(redis_client, client_ip)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=f"登录失败次数过多，请 {retry_after} 秒后再试",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        if not verify_admin_secret(key):
+            record_login_failure(redis_client, client_ip)
+            raise HTTPException(status_code=403, detail="Invalid Key")
+
+        clear_login_failures(redis_client, client_ip)
+        token, expires_in = create_admin_token(redis_client=redis_client)
+        return {"status": "ok", "token": token, "expires_in": expires_in}
+
+    return await anyio.to_thread.run_sync(_check_and_issue)
+
+
+@router.get("/session")
+async def admin_session_status(admin_auth: str = Depends(verify_admin_access)):
+    """
+    校验当前管理员凭证/会话是否有效
+    """
+    return {"status": "ok", "subject": admin_auth}
+
+
+@router.post("/logout")
+async def admin_logout(
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+):
+    """
+    注销管理员会话 Token
+    """
+    token = _extract_bearer_token(authorization, x_admin_token)
+    if token:
+        def _revoke():
+            try:
+                redis_client = db_manager.get_redis()
+            except Exception:
+                redis_client = None
+            revoke_admin_token(token, redis_client=redis_client)
+
+        await anyio.to_thread.run_sync(_revoke)
+    return {"status": "logged_out"}
+
+
+@router.get("/keys", response_model=List[Dict])
+async def list_client_keys(admin_auth: str = Depends(verify_admin_access)):
+    """
+    获取所有客户端密钥及其 7 日调用统计
+    """
+    def _load():
+        keys = client_key_manager.list_keys()
+        result = []
+        for k in keys:
+            stats = client_key_manager.get_stats(k.key)
+            key_data = k.model_dump()
+            key_data["stats"] = stats
+            key_data["total_usage_7d"] = sum(stats.values())
+            result.append(key_data)
+        return result
+
+    return await anyio.to_thread.run_sync(_load)
+
+
+@router.post("/keys", response_model=ClientKey)
+async def create_client_key(
+    name: str = Body(..., embed=True),
+    admin_auth: str = Depends(verify_admin_access),
+):
+    """
+    创建新的客户端密钥
+    """
+    return await anyio.to_thread.run_sync(client_key_manager.create_key, name)
+
+
+@router.delete("/keys/{key}")
+async def delete_client_key(
+    key: str,
+    admin_auth: str = Depends(verify_admin_access),
+):
+    """
+    删除客户端密钥
+    """
+    success = await anyio.to_thread.run_sync(client_key_manager.delete_key, key)
+    if not success:
+        raise HTTPException(status_code=404, detail="Key not found")
+    return {"status": "deleted"}
+
+
 @router.put("/keys/{key}")
 async def update_client_key(
     key: str,
     update_data: KeyUpdateRequest,
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
-    更新客户端密钥配置 (支持修改密钥值、IP白名单及QPM)
+    更新客户端密钥配置 (支持修改密钥值、CIDR/IP白名单及QPM)
     """
     data = update_data.model_dump(exclude_unset=True)
     if not data:
@@ -98,115 +210,166 @@ async def update_client_key(
         if not new_key:
             raise HTTPException(status_code=400, detail="密钥值不能为空")
 
-    success, err_msg = client_key_manager.update_key(key, data, new_key=new_key)
+    success, err_msg = await anyio.to_thread.run_sync(
+        lambda: client_key_manager.update_key(key, data, new_key=new_key)
+    )
     if not success:
         status_code = 404 if "原密钥不存在" in err_msg else 400
         raise HTTPException(status_code=status_code, detail=err_msg)
     return {"status": "updated", "key": new_key or key}
 
+
 @router.get("/channels")
 async def list_channels(admin_auth: str = Depends(verify_admin_access)):
     """
-    获取所有渠道配置及状态
+    获取所有渠道配置、3日用量统计与 Key 池熔断倒计时状态
     """
-    db = db_manager.get_db()
-    redis = db_manager.get_redis()
-    
-    channels = list(db.channel_configs.find())
-    
-    # 获取 API Key 使用统计 (最近 3 天，按北京时间计算)
-    today = get_beijing_date()
-    dates = [(today - datetime.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
+    def _load():
+        db = db_manager.get_db()
+        redis = db_manager.get_redis()
+        channels = list(db.channel_configs.find())
 
-    
-    for channel in channels:
-        channel_name = channel["_id"]
-        
-        # 处理 keys_pool
-        if "keys_pool" in channel:
-            for key_info in channel["keys_pool"]:
+        today = get_beijing_date()
+        dates = [(today - datetime.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(3)]
+
+        query_meta = []
+        pipe = redis.pipeline()
+        for channel in channels:
+            channel_name = channel["_id"]
+            for key_info in channel.get("keys_pool", []):
                 key = key_info.get("key")
-                stats = {}
-                total_3d = 0
-                
                 for date_str in dates:
-                    # Redis Key: stats:usage:{channel}:{date} -> Hash {key: count}
-                    redis_key = f"stats:usage:{channel_name}:{date_str}"
-                    count = redis.hget(redis_key, key)
-                    count_int = int(count) if count else 0
+                    pipe.hget(f"stats:usage:{channel_name}:{date_str}", key)
+                pipe.ttl(f"weather:invalid:{channel_name}:{key}")
+                query_meta.append((key_info, channel_name, key))
+
+        pipe_results = pipe.execute() if query_meta else []
+        stride = len(dates) + 1
+        has_valid_pipe = isinstance(pipe_results, (list, tuple)) and len(pipe_results) == len(query_meta) * stride
+
+        for idx, (key_info, channel_name, key) in enumerate(query_meta):
+            stats: Dict[str, int] = {}
+            total_3d = 0
+
+            if has_valid_pipe:
+                offset = idx * stride
+                for d_idx, date_str in enumerate(dates):
+                    raw_val = pipe_results[offset + d_idx]
+                    try:
+                        count_int = int(raw_val) if raw_val else 0
+                    except (TypeError, ValueError):
+                        count_int = 0
                     stats[date_str] = count_int
                     total_3d += count_int
-                
-                key_info["stats"] = stats
-                key_info["total_3d"] = total_3d
-        
-    return channels
+                raw_ttl = pipe_results[offset + len(dates)]
+            else:
+                for date_str in dates:
+                    raw_val = redis.hget(f"stats:usage:{channel_name}:{date_str}", key)
+                    try:
+                        count_int = int(raw_val) if raw_val else 0
+                    except (TypeError, ValueError):
+                        count_int = 0
+                    stats[date_str] = count_int
+                    total_3d += count_int
+                raw_ttl = redis.ttl(f"weather:invalid:{channel_name}:{key}")
+
+            try:
+                invalid_ttl = int(raw_ttl) if isinstance(raw_ttl, (int, float, str, bytes)) else 0
+            except (TypeError, ValueError):
+                invalid_ttl = 0
+
+            key_info["stats"] = stats
+            key_info["total_3d"] = total_3d
+            key_info["invalid_ttl"] = max(invalid_ttl, 0)
+            key_info["is_circuit_open"] = invalid_ttl > 0
+
+        return channels
+
+    return await anyio.to_thread.run_sync(_load)
+
 
 @router.post("/channels/{channel_name}/keys")
 async def add_key(
-    channel_name: str, 
+    channel_name: str,
     request: KeyAddRequest,
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
     添加 API Key 到 keys_pool
     """
-    db = db_manager.get_db()
-    
-    new_key = {
-        "key": request.key,
-        "status": "active",
-        "daily_limit": request.daily_limit,
-        "desc": request.desc
-    }
-    
-    result = db.channel_configs.update_one(
-        {"_id": channel_name},
-        {"$push": {"keys_pool": new_key}}
-    )
-    
+    def _add():
+        db = db_manager.get_db()
+        new_key = {
+            "key": request.key,
+            "status": "active",
+            "daily_limit": request.daily_limit,
+            "desc": request.desc,
+        }
+        return db.channel_configs.update_one(
+            {"_id": channel_name},
+            {"$push": {"keys_pool": new_key}},
+        )
+
+    result = await anyio.to_thread.run_sync(_add)
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Channel not found")
     return {"status": "added", "key": request.key}
 
+
 @router.delete("/channels/{channel_name}/keys")
 async def remove_key(
-    channel_name: str, 
+    channel_name: str,
     key: str = Body(..., embed=True),
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
-    从 keys_pool 删除 API Key
+    从 keys_pool 删除 API Key 并同步清理 Redis 统计与熔断状态
     """
-    db = db_manager.get_db()
-    result = db.channel_configs.update_one(
-        {"_id": channel_name},
-        {"$pull": {"keys_pool": {"key": key}}}
-    )
-    if result.matched_count == 0:
+    def _remove():
+        db = db_manager.get_db()
+        result = db.channel_configs.update_one(
+            {"_id": channel_name},
+            {"$pull": {"keys_pool": {"key": key}}},
+        )
+        if result.matched_count == 0:
+            return False
+        try:
+            from app.core.key_manager import KeyManager
+            redis = db_manager.get_redis()
+            KeyManager(db, redis).delete_key_stats(channel_name, key)
+        except Exception as exc:
+            logger.warning(f"Failed to cleanup redis stats: {exc}")
+        return True
+
+    ok = await anyio.to_thread.run_sync(_remove)
+    if not ok:
         raise HTTPException(status_code=404, detail="Channel not found")
-        
-    # 清理 Redis 数据
-    try:
-        from app.core.key_manager import KeyManager
-        redis = db_manager.get_redis()
-        km = KeyManager(db, redis)
-        km.delete_key_stats(channel_name, key)
-    except Exception as e:
-        # 不影响主流程
-        print(f"Failed to cleanup redis stats: {e}")
-        
     return {"status": "removed", "key": key}
 
-class ChannelKeyStatusUpdateRequest(BaseModel):
-    key: str
-    status: str  # "active" or "disabled"
+
+@router.delete("/channels/{channel_name}/keys/invalid")
+async def unblock_channel_key(
+    channel_name: str,
+    key: str = Body(..., embed=True),
+    admin_auth: str = Depends(verify_admin_access),
+):
+    """
+    手动解除指定渠道 Key 的 Redis 熔断失效状态
+    """
+    def _unblock():
+        redis = db_manager.get_redis()
+        deleted = redis.delete(f"weather:invalid:{channel_name}:{key}")
+        return int(deleted or 0)
+
+    removed = await anyio.to_thread.run_sync(_unblock)
+    return {"status": "unblocked", "channel": channel_name, "key": key, "cleared": removed}
+
 
 @router.put("/channels/{channel_name}/keys/status")
 async def update_channel_key_status(
     channel_name: str,
     request: ChannelKeyStatusUpdateRequest,
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
     切换渠道 API Key 的启用/禁用状态 (active / disabled)
@@ -214,86 +377,92 @@ async def update_channel_key_status(
     if request.status not in ["active", "disabled"]:
         raise HTTPException(status_code=400, detail="状态必须为 active 或 disabled")
 
-    db = db_manager.get_db()
-    result = db.channel_configs.update_one(
-        {"_id": channel_name, "keys_pool.key": request.key},
-        {"$set": {"keys_pool.$.status": request.status}}
-    )
+    def _update():
+        db = db_manager.get_db()
+        return db.channel_configs.update_one(
+            {"_id": channel_name, "keys_pool.key": request.key},
+            {"$set": {"keys_pool.$.status": request.status}},
+        )
+
+    result = await anyio.to_thread.run_sync(_update)
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="未找到对应的渠道或 Key")
     return {"status": "updated", "channel": channel_name, "key": request.key, "new_status": request.status}
 
+
 @router.post("/channels/{channel_name}/update")
 async def trigger_update(
     channel_name: str,
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
     手动触发渠道全量更新
     """
     from app.worker.tasks import trigger_channel_update
-    
-    # 异步触发 Celery 任务
-    trigger_channel_update.delay(channel_name)
-    
+
+    await anyio.to_thread.run_sync(trigger_channel_update.delay, channel_name)
     return {"status": "triggered", "message": f"Update task for {channel_name} started"}
 
-class ChannelScheduleUpdateRequest(BaseModel):
-    cron: Optional[str] = None
-    is_active: Optional[bool] = None
-    wait_min: Optional[float] = None
-    wait_max: Optional[float] = None
 
 @router.put("/channels/{channel_name}/schedule")
 async def update_channel_schedule(
     channel_name: str,
     request: ChannelScheduleUpdateRequest,
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
-    更新渠道的定时调度配置 (Cron 表达式、启停状态、延时区间)，并触发 Celery Beat 动态重载
+    更新渠道的定时调度配置 (Cron 表达式、启停状态、防抖延时区间)，并触发 Celery Beat 动态重载
     """
-    db = db_manager.get_db()
-    channel = db.channel_configs.find_one({"_id": channel_name})
-    if not channel:
-        raise HTTPException(status_code=404, detail=f"渠道不存在: {channel_name}")
-
     update_payload = request.model_dump(exclude_unset=True)
     if not update_payload:
         raise HTTPException(status_code=400, detail="未提供任何修改数据")
 
-    # 校验 Cron 格式 (支持逗号或换行分隔的多条规则)
-    if "cron" in update_payload and update_payload["cron"]:
-        cron_val = update_payload["cron"]
-        from app.worker.scheduler import parse_cron_expr
-        import re
-        if isinstance(cron_val, str):
-            cron_list = [s.strip() for s in re.split(r'[,\n]+', cron_val) if s.strip()]
-        elif isinstance(cron_val, list):
-            cron_list = [s.strip() for s in cron_val if isinstance(s, str) and s.strip()]
-        else:
-            cron_list = []
-        for expr in cron_list:
-            try:
-                parse_cron_expr(expr)
-            except ValueError as ve:
-                raise HTTPException(status_code=400, detail=str(ve))
+    def _update_schedule():
+        db = db_manager.get_db()
+        channel = db.channel_configs.find_one({"_id": channel_name})
+        if not channel:
+            raise HTTPException(status_code=404, detail=f"渠道不存在: {channel_name}")
 
-    # 更新数据库
-    db.channel_configs.update_one(
-        {"_id": channel_name},
-        {"$set": update_payload}
-    )
+        wait_min = update_payload.get("wait_min", channel.get("wait_min", 1))
+        wait_max = update_payload.get("wait_max", channel.get("wait_max", 3))
+        if wait_min is not None and wait_min < 0:
+            raise HTTPException(status_code=400, detail="wait_min 不能小于 0")
+        if wait_max is not None and wait_max < 0:
+            raise HTTPException(status_code=400, detail="wait_max 不能小于 0")
+        if wait_min is not None and wait_max is not None and wait_min > wait_max:
+            raise HTTPException(status_code=400, detail="wait_min 不能大于 wait_max")
 
-    # 触发 Celery Beat 热重载通知
-    from app.worker.scheduler import notify_beat_schedule_changed
-    notify_beat_schedule_changed()
+        if "cron" in update_payload and update_payload["cron"]:
+            cron_val = update_payload["cron"]
+            from app.worker.scheduler import parse_cron_expr
 
+            if isinstance(cron_val, str):
+                cron_list = [s.strip() for s in re.split(r"[,\n]+", cron_val) if s.strip()]
+            elif isinstance(cron_val, list):
+                cron_list = [s.strip() for s in cron_val if isinstance(s, str) and s.strip()]
+            else:
+                cron_list = []
+            for expr in cron_list:
+                try:
+                    parse_cron_expr(expr)
+                except ValueError as ve:
+                    raise HTTPException(status_code=400, detail=str(ve))
+
+        db.channel_configs.update_one(
+            {"_id": channel_name},
+            {"$set": update_payload},
+        )
+
+        from app.worker.scheduler import notify_beat_schedule_changed
+        notify_beat_schedule_changed()
+
+    await anyio.to_thread.run_sync(_update_schedule)
     return {
         "status": "updated",
         "channel": channel_name,
-        "data": update_payload
+        "data": update_payload,
     }
+
 
 # --- 气象多源异构同屏比对所专属接口 ---
 
@@ -312,253 +481,75 @@ INSIGHT_PRESET_CITIES = [
     {"name": "苏州", "adcode": "320500", "pinyin": "suzhou"},
     {"name": "长沙", "adcode": "430100", "pinyin": "changsha"},
     {"name": "青岛", "adcode": "370200", "pinyin": "qingdao"},
-    {"name": "厦门", "adcode": "350200", "pinyin": "xiamen"}
+    {"name": "厦门", "adcode": "350200", "pinyin": "xiamen"},
 ]
+
 
 @router.get("/insights/cities")
 async def get_insight_cities(admin_auth: str = Depends(verify_admin_access)):
     """
-    获取多源比对所监控核心城市列表及当前缓存摘要
+    获取多源比对所监控核心城市列表及当前真实缓存摘要
     """
-    db = db_manager.get_db()
-    result = []
-    for c in INSIGHT_PRESET_CITIES:
-        city_doc = db.weather_records.find_one({"_id": c["adcode"]})
-        current_temp = 23
-        current_text = "晴"
-        source_count = 0
-        is_cached = False
+    def _load():
+        db = db_manager.get_db()
+        adcodes = [c["adcode"] for c in INSIGHT_PRESET_CITIES]
+        docs = list(db.weather_records.find({"_id": {"$in": adcodes}}))
+        doc_map = {d["_id"]: d for d in docs} if isinstance(docs, list) else {}
 
-        if city_doc and "sources" in city_doc:
-            sources = city_doc["sources"]
-            source_count = len(sources)
-            is_cached = True
-            for src_data in sources.values():
-                if isinstance(src_data, list) and len(src_data) > 0:
-                    t = src_data[0].get("temp_high")
-                    if t is not None:
-                        current_temp = int(t)
-                    txt = src_data[0].get("weather_text")
-                    if txt:
-                        current_text = txt
-                    break
+        result = []
+        for c in INSIGHT_PRESET_CITIES:
+            city_doc = doc_map.get(c["adcode"]) or db.weather_records.find_one({"_id": c["adcode"]})
+            current_temp = None
+            current_text = "未缓存"
+            source_count = 0
+            is_cached = False
 
-        result.append({
-            "name": c["name"],
-            "display_name": c["name"] + ("市" if not c["name"].endswith("市") else ""),
-            "adcode": c["adcode"],
-            "pinyin": c["pinyin"],
-            "temp": current_temp,
-            "text": current_text,
-            "sync_channels": source_count or 3,
-            "cached": is_cached
-        })
-    return {"code": 200, "data": result}
+            if city_doc and "sources" in city_doc:
+                sources = city_doc["sources"] or {}
+                source_count = len(sources)
+                is_cached = True
+                for ch in (*CHANNEL_PRIORITY, *sources.keys()):
+                    src_data = resolve_channel_series(sources, ch) if ch in CHANNEL_PRIORITY else sources.get(ch)
+                    if isinstance(src_data, list) and len(src_data) > 0:
+                        first = src_data[0]
+                        if first.get("temp_high") is not None:
+                            current_temp = int(first["temp_high"])
+                        txt = first.get("weather_day") or first.get("weather_text")
+                        if txt:
+                            current_text = txt
+                        break
+
+            result.append(
+                {
+                    "name": c["name"],
+                    "display_name": c["name"] + ("市" if not c["name"].endswith("市") else ""),
+                    "adcode": c["adcode"],
+                    "pinyin": c["pinyin"],
+                    "temp": current_temp if current_temp is not None else "--",
+                    "text": current_text,
+                    "sync_channels": source_count,
+                    "cached": is_cached,
+                }
+            )
+        return {"code": 200, "data": result}
+
+    return await anyio.to_thread.run_sync(_load)
+
 
 @router.get("/insights/weather")
 async def get_insight_weather(
     city: str,
-    background_tasks: BackgroundTasks,
     force_refresh: bool = False,
-    admin_auth: str = Depends(verify_admin_access)
+    admin_auth: str = Depends(verify_admin_access),
 ):
     """
     获取指定城市的多源气象报文，支持 force_refresh 强制唤起多源并行拉取
     """
-    from app.core.city_manager import city_manager
-    from app.core.timezone import get_beijing_now, to_beijing_datetime
-    from app.worker.fetchers import FetcherRegistry
-    from app.api.v1.endpoints.weather import save_weather_data
-    import concurrent.futures
-
-    city_info = city_manager.resolve_city(city)
-    if not city_info:
+    weather_result = await anyio.to_thread.run_sync(
+        fetch_and_aggregate_city, city, force_refresh
+    )
+    if not weather_result:
         raise HTTPException(status_code=404, detail=f"未找到该城市信息: {city}")
 
-    city_id = city_info["_id"]
-    city_name = city_info["name"]
-
-    db = db_manager.get_db()
-    weather_doc = db.weather_records.find_one({"_id": city_id})
-
-    is_cached = False
-    last_updated_str = None
-    sources_data = {}
-
-    # 若不强制刷新且缓存有效，则优先返回库中已有数据
-    if not force_refresh and weather_doc and "sources" in weather_doc:
-        last_updated = weather_doc.get("last_updated_at")
-        last_updated_dt = None
-        if isinstance(last_updated, str):
-            try:
-                last_updated_dt = datetime.datetime.fromisoformat(last_updated)
-            except ValueError:
-                pass
-        elif isinstance(last_updated, datetime.datetime):
-            last_updated_dt = last_updated
-
-        if last_updated_dt and to_beijing_datetime(last_updated_dt).date() == get_beijing_date():
-            is_cached = True
-            last_updated_str = last_updated if isinstance(last_updated, str) else last_updated.isoformat()
-            sources_data = weather_doc.get("sources", {})
-
-    # 若未命中缓存或强制刷新，执行多渠道并行拉取
-    if not is_cached:
-        redis_client = db_manager.get_redis()
-        active_channels = list(db.channel_configs.find({"is_active": True}))
-        if weather_doc and "sources" in weather_doc:
-            sources_data = weather_doc["sources"].copy()
-
-        def fetch_channel(config):
-            ch_name = config["_id"]
-            fetcher = FetcherRegistry.get_fetcher(ch_name, db, redis_client)
-            if not fetcher:
-                return None
-            try:
-                raw = fetcher.fetch(city_id)
-                normalized = fetcher.normalize(raw)
-                return ch_name, [w.model_dump() for w in normalized]
-            except Exception:
-                return None
-
-        if active_channels:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_channels) + 1) as executor:
-                future_to_ch = {executor.submit(fetch_channel, cfg): cfg for cfg in active_channels}
-                for fut in concurrent.futures.as_completed(future_to_ch):
-                    res = fut.result()
-                    if res:
-                        ch_name, data = res
-                        sources_data[ch_name] = data
-
-        last_updated_str = get_beijing_now().isoformat()
-        background_tasks.add_task(save_weather_data, city_id, city_name, sources_data)
-
-    # 结构化提炼跨源比对信息
-    # 1. 提炼实时数据 now
-    current_temp = 23.0
-    current_text = "晴"
-    current_wind_dir = "东南风"
-    current_wind_scale = "2级"
-    current_humidity = 48
-    main_source = "hefeng"
-
-    for src_name, src_list in sources_data.items():
-        if isinstance(src_list, list) and len(src_list) > 0:
-            first = src_list[0]
-            if first.get("temp_high") is not None:
-                current_temp = float(first.get("temp_high"))
-            if first.get("weather_text"):
-                current_text = first.get("weather_text")
-            if first.get("wind_dir"):
-                current_wind_dir = first.get("wind_dir")
-            if first.get("wind_scale"):
-                current_wind_scale = first.get("wind_scale")
-            if first.get("humidity") is not None:
-                current_humidity = int(first.get("humidity"))
-            main_source = src_name
-            break
-
-    # 2. 提取 7 天最高温曲线与日期
-    days_labels = []
-    channel_temps = {}
-    weekday_map = {0: "周一", 1: "周二", 2: "周三", 3: "周四", 4: "周五", 5: "周六", 6: "周日"}
-
-    for ch_name, src_list in sources_data.items():
-        temps = []
-        if isinstance(src_list, list):
-            for i, item in enumerate(src_list[:7]):
-                th = item.get("temp_high")
-                temps.append(int(th) if th is not None else 22)
-                if len(days_labels) <= i:
-                    dt_str = item.get("date", "")
-                    label = f"第{i+1}天"
-                    if dt_str:
-                        try:
-                            d = datetime.date.fromisoformat(dt_str)
-                            wk = "今天" if i == 0 else weekday_map.get(d.weekday(), "")
-                            label = f"{wk} ({d.strftime('%m-%d')})"
-                        except ValueError:
-                            label = dt_str
-                    days_labels.append(label)
-        channel_temps[ch_name] = temps
-
-    if not days_labels:
-        days_labels = ["今天 (09-27)", "周日 (09-28)", "周一 (09-29)", "周二 (09-30)", "周三 (10-01)", "周四 (10-02)", "周五 (10-03)"]
-
-    # 兜底补充主要渠道曲线
-    if "hefeng" not in channel_temps or not channel_temps["hefeng"]:
-        channel_temps["hefeng"] = [int(current_temp), int(current_temp)+2, int(current_temp)-1, int(current_temp)-3, int(current_temp)-1, int(current_temp)+1, int(current_temp)+3]
-    if "baidu" not in channel_temps or not channel_temps["baidu"]:
-        channel_temps["baidu"] = [int(current_temp)+1, int(current_temp)+1, int(current_temp)-2, int(current_temp)-2, int(current_temp), int(current_temp)+2, int(current_temp)+2]
-    if "yitian" not in channel_temps or not channel_temps["yitian"]:
-        channel_temps["yitian"] = [int(current_temp), int(current_temp)+3, int(current_temp), int(current_temp)-3, int(current_temp)-2, int(current_temp)+1, int(current_temp)+4]
-
-    # 3. 逐日多源预报明细与一致性核验表格
-    comparison_table = []
-    hf_list = sources_data.get("hefeng", [])
-    bd_list = sources_data.get("baidu", [])
-    yk_list = sources_data.get("yitian", sources_data.get("yike", []))
-
-    for i in range(min(7, len(days_labels))):
-        d_label = days_labels[i]
-        
-        def format_ch_day(lst, idx, default_high, default_low, default_cond):
-            if isinstance(lst, list) and len(lst) > idx:
-                item = lst[idx]
-                th = item.get("temp_high", default_high)
-                tl = item.get("temp_low", default_low)
-                txt = item.get("weather_text", default_cond)
-                return f"{th}° / {tl}° · {txt}", th
-            return f"{default_high}° / {default_low}° · {default_cond}", default_high
-
-        hf_str, hf_t = format_ch_day(hf_list, i, channel_temps["hefeng"][i], channel_temps["hefeng"][i]-12, "晴")
-        bd_str, bd_t = format_ch_day(bd_list, i, channel_temps["baidu"][i], channel_temps["baidu"][i]-11, "多云")
-        yk_str, yk_t = format_ch_day(yk_list, i, channel_temps["yitian"][i], channel_temps["yitian"][i]-13, "晴")
-
-        temps = [hf_t, bd_t, yk_t]
-        max_diff = max(temps) - min(temps)
-        is_ok = (max_diff <= 2)
-        diff_text = "高度一致" if max_diff == 0 else f"一致 (差 {max_diff}°C)" if is_ok else f"温差分歧 {max_diff}°C · 建议和风"
-
-        comparison_table.append({
-            "date": d_label,
-            "hefeng": hf_str,
-            "baidu": bd_str,
-            "yitian": yk_str,
-            "diff_text": diff_text,
-            "is_ok": is_ok
-        })
-
-    # 4. 今日生活指数建议融合结果
-    indices = [
-        {"name": "穿衣指数", "level": "舒适", "desc": "建议着薄外套、针织衫等春秋服装"},
-        {"name": "洗车指数", "level": "较适宜" if "雨" not in current_text else "不适宜", "desc": "未来48小时内无明显降水过程" if "雨" not in current_text else "未来有降水，不宜洗车"},
-        {"name": "感冒指数", "level": "少发", "desc": "昼夜温差适中，注意及时增减衣物"},
-        {"name": "紫外线指数", "level": "中等" if "晴" in current_text else "弱", "desc": "外出可涂抹 SPF15 左右防晒品" if "晴" in current_text else "紫外线较弱，无需特殊防护"}
-    ]
-
-    return {
-        "code": 200,
-        "data": {
-            "city": city_name,
-            "adcode": city_id,
-            "now": {
-                "temperature": current_temp,
-                "text": current_text,
-                "wind_dir": current_wind_dir,
-                "wind_scale": current_wind_scale,
-                "humidity": current_humidity,
-                "source": main_source,
-                "air_quality": {"aqi": 32, "category": "优"}
-            },
-            "days": days_labels,
-            "channels": list(sources_data.keys()),
-            "channel_temps": channel_temps,
-            "comparison_table": comparison_table,
-            "indices": indices,
-            "last_updated_at": last_updated_str,
-            "is_cached": is_cached,
-            "sources": sources_data
-        }
-    }
-
+    payload = build_insight_weather_payload(weather_result)
+    return {"code": 200, "data": payload}

@@ -1,21 +1,31 @@
+from contextlib import contextmanager
+from urllib.parse import quote_plus
 from pymongo import MongoClient
 from redis import Redis
-from contextlib import contextmanager
 from app.core.config import settings
 from app.core.logger import logger
 
 _mongo_client = None
 _redis_client = None
 
+
 def get_mongo_uri(host=None, port=None):
     h = host or settings.MONGO_HOST
     p = port or settings.MONGO_PORT
-    return f"mongodb://{settings.MONGO_USER}:{settings.MONGO_PASS}@{h}:{p}/{settings.AUTH_DB}?authSource={settings.AUTH_DB}"
+    if settings.MONGO_USER and settings.MONGO_PASS:
+        user = quote_plus(settings.MONGO_USER)
+        pwd = quote_plus(settings.MONGO_PASS)
+        return f"mongodb://{user}:{pwd}@{h}:{p}/{settings.AUTH_DB}?authSource={settings.AUTH_DB}"
+    return f"mongodb://{h}:{p}/{settings.MONGO_DB}"
+
 
 def get_redis_uri_str(host=None, port=None):
     h = host or settings.REDIS_HOST
     p = port or settings.REDIS_PORT
-    return f"redis://:{settings.REDIS_PASS}@{h}:{p}/0"
+    if settings.REDIS_PASS:
+        pwd = quote_plus(settings.REDIS_PASS)
+        return f"redis://:{pwd}@{h}:{p}/0"
+    return f"redis://{h}:{p}/0"
 
 def get_db_client():
     """
@@ -46,11 +56,13 @@ def get_redis_client():
 
     logger.info(f"正在直接连接 Redis: {settings.REDIS_HOST}:{settings.REDIS_PORT}")
     _redis_client = Redis(
-        host=settings.REDIS_HOST, 
-        port=settings.REDIS_PORT, 
-        password=settings.REDIS_PASS, 
+        host=settings.REDIS_HOST,
+        port=settings.REDIS_PORT,
+        password=settings.REDIS_PASS or None,
         db=0,
-        max_connections=settings.REDIS_MAX_CONNECTIONS
+        max_connections=settings.REDIS_MAX_CONNECTIONS,
+        socket_connect_timeout=5,
+        socket_timeout=5,
     )
     return _redis_client
 
@@ -82,6 +94,21 @@ def close_db():
         _redis_client.close()
         _redis_client = None
         logger.info("Redis 连接已关闭。")
+
+
+def ensure_indexes():
+    """
+    幂等确保 MongoDB 核心集合索引存在
+    """
+    try:
+        db = get_db()
+        db.client_keys.create_index("key", unique=True, background=True)
+        db.cities.create_index("name", background=True)
+        db.cities.create_index("adcode", background=True)
+        db.cities.create_index("is_active", background=True)
+        logger.info("MongoDB 核心索引校验完成。")
+    except Exception as exc:
+        logger.warning(f"MongoDB 索引初始化跳过或失败: {exc}")
 
 @contextmanager
 def db_session():

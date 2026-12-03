@@ -1,110 +1,120 @@
+from typing import Dict, List
 import requests
-from typing import List, Dict
+
+from app.core.logger import logger
+from app.models.weather import StandardDailyWeather
 from app.worker.fetchers.base import BaseFetcher
 from app.worker.fetchers.registry import FetcherRegistry
-from app.models.weather import StandardDailyWeather
-from app.core.logger import logger
+
 
 @FetcherRegistry.register("hefeng")
 class HeFengFetcher(BaseFetcher):
     """
     和风天气 (QWeather) 抓取器
     """
+
     CHANNEL_NAME = "hefeng"
-  
 
     def fetch(self, city_id: str) -> Dict:
         """
-        抓取和风天气数据
+        抓取和风天气 7 日预报数据
         """
-        # 1. 获取和风 City ID
         city_doc = self.key_manager.db.cities.find_one({"_id": city_id})
         if not city_doc:
             raise Exception(f"City not found: {city_id}")
-        
-        # 2. 获取和风天气 location_id
+
         location_id = city_doc.get("mappings", {}).get("hefeng", {}).get("id")
         if not location_id:
             raise Exception(f"HeFeng ID not found for city: {city_doc.get('name')} ({city_id})")
-        
-        # 重试循环:当key失效时自动获取新key重试
-        while True:
-            # 3. 获取 Key
-            key_str = self.key_manager.get_key(self.CHANNEL_NAME)
 
-            if "|" in key_str:
-                KEY_BASE_URL, key = key_str.split("|")
-            else:
+        last_error: Exception | None = None
+        for attempt in range(1, self.MAX_KEY_RETRIES + 1):
+            key_str = self.acquire_key_or_raise(self.CHANNEL_NAME)
+
+            try:
+                key_base_url, key = self.parse_key_pair(self.CHANNEL_NAME, key_str)
+            except ValueError as exc:
                 logger.error(f"[{self.CHANNEL_NAME}] Key 格式无效: {key_str}")
                 self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str)
-                continue  # 获取下一个key重试
-            
-            # 确保BASE_URL包含协议
-            if not KEY_BASE_URL.startswith("http://") and not KEY_BASE_URL.startswith("https://"):
-                KEY_BASE_URL = "https://" + KEY_BASE_URL
-                
-            # 4. 调用 API
-            BASE_URL = KEY_BASE_URL + "/v7/weather/7d"
-            logger.info(f"[{self.CHANNEL_NAME}] 正在使用 location_id {location_id} 抓取 {city_doc.get('name')} (Key: {key_str})...")
+                last_error = exc
+                continue
+
+            if not key_base_url.startswith(("http://", "https://")):
+                key_base_url = "https://" + key_base_url
+
+            base_url = key_base_url.rstrip("/") + "/v7/weather/7d"
+            logger.info(
+                f"[{self.CHANNEL_NAME}] 正在使用 location_id {location_id} 抓取 {city_doc.get('name')} "
+                f"(attempt {attempt}/{self.MAX_KEY_RETRIES})..."
+            )
             try:
-                params = {
-                    "location": location_id,
-                    "key": key
-                }
-                response = requests.get(BASE_URL, params=params, timeout=10)
+                response = self.session.get(
+                    base_url,
+                    params={"location": location_id, "key": key},
+                    timeout=self.DEFAULT_TIMEOUT,
+                )
                 response.raise_for_status()
                 data = response.json()
-                
-                code = data.get("code")
+
+                code = str(data.get("code", ""))
                 if code != "200":
-                    # 402: 超过日限额, 429: 超过QPM
-                    if code in ["301", "302"]:
-                        logger.warning(f"[{self.CHANNEL_NAME}] Key {key_str} 限额/频率超限 (Code: {code})")
+                    if code in {"301", "302", "402"}:
+                        logger.warning(f"[{self.CHANNEL_NAME}] Key 日限额超限 (Code: {code})")
                         self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str, until_midnight=True)
-                        continue  # 换key重试
-                    elif code in ["401", "403"]:
-                        logger.warning(f"[{self.CHANNEL_NAME}] Key {key_str} 认证失败 (Code: {code})")
+                        last_error = RuntimeError(f"HeFeng quota exceeded: {code}")
+                        continue
+                    if code == "429":
+                        logger.warning(f"[{self.CHANNEL_NAME}] Key QPM 超限 (Code: 429)，短暂冷却")
+                        self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str, duration=60)
+                        last_error = RuntimeError("HeFeng QPM exceeded: 429")
+                        continue
+                    if code in {"401", "403"}:
+                        logger.warning(f"[{self.CHANNEL_NAME}] Key 认证失败 (Code: {code})")
                         self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str, duration=86400)
-                        continue  # 换key重试
-                    else:
-                        raise Exception(f"HeFeng API Error: {code}")
-                    
+                        last_error = RuntimeError(f"HeFeng auth failed: {code}")
+                        continue
+                    raise Exception(f"HeFeng API Error: {code}")
+
                 return data
-            except requests.exceptions.RequestException as e:
-                logger.error(f"[{self.CHANNEL_NAME}] Fetch failed for {location_id}: {e}")
-                raise e
+            except requests.exceptions.RequestException as exc:
+                logger.error(f"[{self.CHANNEL_NAME}] 网络请求失败 ({location_id}): {exc}")
+                last_error = exc
+                if attempt >= self.MAX_KEY_RETRIES:
+                    raise exc
+
+        raise last_error or RuntimeError(f"[{self.CHANNEL_NAME}] 重试次数耗尽 ({location_id})")
 
     def normalize(self, raw_data: Dict) -> List[StandardDailyWeather]:
         """
-        标准化数据
+        标准化和风天气预报数据
         """
-        results = []
+        results: List[StandardDailyWeather] = []
         daily_list = raw_data.get("daily", [])
-        
+
         for item in daily_list:
-            # QWeather daily format:
-            # fxDate, tempMax, tempMin, textDay, textNight, windDirDay, windScaleDay, humidity
-            if item.get("windDirDay")==item.get("windDirNight"):
-                wind_direction = item.get("windDirDay") # 假设字段: 白天风向
-            else:
-                wind_direction=item.get("windDirDay")+' 转 '+item.get("windDirNight")
-            
-            if item.get("windScaleDay")==item.get("windScaleNight"):
-                    wind_scale = item.get("windScaleDay")+'级'    # 假设字段: 白天风力
-            else:
-                wind_scale=item.get("windScaleDay")+'级 转 '+item.get("windScaleNight")+'级'
-                
+            dir_day = item.get("windDirDay") or "无持续风向"
+            dir_night = item.get("windDirNight") or dir_day
+            wind_direction = dir_day if dir_day == dir_night else f"{dir_day} 转 {dir_night}"
+
+            scale_day = item.get("windScaleDay") or "0"
+            scale_night = item.get("windScaleNight") or scale_day
+            wind_scale = (
+                f"{scale_day}级"
+                if scale_day == scale_night
+                else f"{scale_day}级 转 {scale_night}级"
+            )
+
             weather = StandardDailyWeather(
-                date=item.get("fxDate"),
-                temp_high=int(item.get("tempMax")),
-                temp_low=int(item.get("tempMin")),
-                weather_day=item.get("textDay"),
-                weather_night=item.get("textNight"),
-                humidity=int(item.get("humidity", 0)),
+                date=item.get("fxDate") or "",
+                temp_high=int(item.get("tempMax") or 0),
+                temp_low=int(item.get("tempMin") or 0),
+                weather_day=item.get("textDay") or "未知",
+                weather_night=item.get("textNight") or "未知",
+                humidity=int(item.get("humidity") or 0),
                 wind_direction=wind_direction,
                 wind_scale=wind_scale,
-                lifestyle=[]
+                lifestyle=[],
             )
             results.append(weather)
-            
+
         return results

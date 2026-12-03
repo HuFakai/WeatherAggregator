@@ -5,9 +5,7 @@ WeatherAggregator 线上 API 连通性与功能自动化测试脚本
 仅使用 Python 标准库 (urllib / json / time)，无需安装任何额外依赖，开箱即用。
 
 使用方法:
-    python3 scripts/test_live_api.py
-    或者:
-    python3 scripts/test_live_api.py --host https://weather.zizheng7zfb.com --key ck_1e4e10aedc7c4644
+    python3 scripts/test_live_api.py --host http://127.0.0.1:18050 --key your_client_key
 """
 
 import sys
@@ -19,8 +17,8 @@ import urllib.error
 import urllib.parse
 from datetime import datetime
 
-DEFAULT_HOST = "https://weather.zizheng7zfb.com"
-DEFAULT_KEY = "ck_1e4e10aedc7c4644"
+DEFAULT_HOST = os.getenv("LIVE_TEST_HOST", "http://127.0.0.1:18050")
+DEFAULT_KEY = os.getenv("LIVE_TEST_KEY", "your_client_key_here")
 
 # 终端色彩高亮
 GREEN = "\033[92m"
