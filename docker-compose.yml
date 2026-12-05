@@ -43,6 +43,12 @@ services:
       - REDIS_HOST=host.docker.internal
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, pathlib, redis; cmd = pathlib.Path('/proc/1/cmdline').read_bytes(); assert b'celery' in cmd and b'worker' in cmd; assert redis.Redis(host=os.getenv('REDIS_HOST', '127.0.0.1'), port=int(os.getenv('REDIS_PORT', '6379')), password=os.getenv('REDIS_PASS') or None, socket_connect_timeout=3, socket_timeout=3).ping()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: celery -A app.celery_app worker -l info
 
   beat:
@@ -61,5 +67,11 @@ services:
       - REDIS_HOST=host.docker.internal
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, pathlib, redis; cmd = pathlib.Path('/proc/1/cmdline').read_bytes(); assert b'celery' in cmd and b'beat' in cmd; assert redis.Redis(host=os.getenv('REDIS_HOST', '127.0.0.1'), port=int(os.getenv('REDIS_PORT', '6379')), password=os.getenv('REDIS_PASS') or None, socket_connect_timeout=3, socket_timeout=3).ping()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: celery -A app.celery_app beat -l info
 
