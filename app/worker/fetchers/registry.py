@@ -12,14 +12,26 @@ class FetcherRegistry:
     @classmethod
     def register(cls, channel_name: str):
         """
-        类装饰器：注册 Fetcher 渠道实现
-        例如:
-            @FetcherRegistry.register("baidu")
-            class BaiduFetcher(BaseFetcher):
-                ...
+        类装饰器：注册 Fetcher 渠道实现，并校验继承关系与 CHANNEL_NAME 契约
         """
+        if not isinstance(channel_name, str) or not channel_name.strip():
+            raise ValueError("channel_name 必须为非空字符串")
+        normalized_name = channel_name.strip()
+
         def decorator(subclass: Type[BaseFetcher]):
-            cls._registry[channel_name] = subclass
+            if not isinstance(subclass, type) or not issubclass(subclass, BaseFetcher):
+                raise TypeError(f"{subclass!r} 必须继承自 BaseFetcher")
+            declared = getattr(subclass, "CHANNEL_NAME", None)
+            if declared != normalized_name:
+                raise ValueError(
+                    f"{subclass.__name__}.CHANNEL_NAME ({declared!r}) 与注册名 '{normalized_name}' 不一致"
+                )
+            existing = cls._registry.get(normalized_name)
+            if existing is not None and existing is not subclass:
+                raise ValueError(
+                    f"渠道 '{normalized_name}' 已被 {existing.__name__} 注册，禁止 {subclass.__name__} 覆盖"
+                )
+            cls._registry[normalized_name] = subclass
             return subclass
         return decorator
 

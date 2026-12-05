@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.core.client_key_manager import client_key_manager
 from app.core.db import db_manager
 from app.core.logger import logger
+from app.core.redis_keys import channel_invalid_key, channel_usage_key
 from app.core.security import (
     check_login_rate_limit,
     clear_login_failures,
@@ -20,6 +21,7 @@ from app.core.security import (
     verify_admin_token,
 )
 from app.core.timezone import get_beijing_date
+from app.models.channel import VALID_CHANNEL_KEY_STATUSES
 from app.models.client_key import ClientKey
 from app.services.weather_service import (
     CHANNEL_PRIORITY,
@@ -236,11 +238,11 @@ async def list_channels(admin_auth: str = Depends(verify_admin_access)):
         pipe = redis.pipeline()
         for channel in channels:
             channel_name = channel["_id"]
-            for key_info in channel.get("keys_pool", []):
+            for key_info in channel.get("keys_pool") or []:
                 key = key_info.get("key")
                 for date_str in dates:
-                    pipe.hget(f"stats:usage:{channel_name}:{date_str}", key)
-                pipe.ttl(f"weather:invalid:{channel_name}:{key}")
+                    pipe.hget(channel_usage_key(channel_name, date_str), key)
+                pipe.ttl(channel_invalid_key(channel_name, key))
                 query_meta.append((key_info, channel_name, key))
 
         pipe_results = pipe.execute() if query_meta else []
@@ -264,14 +266,14 @@ async def list_channels(admin_auth: str = Depends(verify_admin_access)):
                 raw_ttl = pipe_results[offset + len(dates)]
             else:
                 for date_str in dates:
-                    raw_val = redis.hget(f"stats:usage:{channel_name}:{date_str}", key)
+                    raw_val = redis.hget(channel_usage_key(channel_name, date_str), key)
                     try:
                         count_int = int(raw_val) if raw_val else 0
                     except (TypeError, ValueError):
                         count_int = 0
                     stats[date_str] = count_int
                     total_3d += count_int
-                raw_ttl = redis.ttl(f"weather:invalid:{channel_name}:{key}")
+                raw_ttl = redis.ttl(channel_invalid_key(channel_name, key))
 
             try:
                 invalid_ttl = int(raw_ttl) if isinstance(raw_ttl, (int, float, str, bytes)) else 0
@@ -358,7 +360,7 @@ async def unblock_channel_key(
     """
     def _unblock():
         redis = db_manager.get_redis()
-        deleted = redis.delete(f"weather:invalid:{channel_name}:{key}")
+        deleted = redis.delete(channel_invalid_key(channel_name, key))
         return int(deleted or 0)
 
     removed = await anyio.to_thread.run_sync(_unblock)
@@ -374,7 +376,7 @@ async def update_channel_key_status(
     """
     切换渠道 API Key 的启用/禁用状态 (active / disabled)
     """
-    if request.status not in ["active", "disabled"]:
+    if request.status not in VALID_CHANNEL_KEY_STATUSES:
         raise HTTPException(status_code=400, detail="状态必须为 active 或 disabled")
 
     def _update():

@@ -4,6 +4,7 @@ from typing import Dict, List, Tuple
 import requests
 
 from app.core.logger import logger
+from app.core.security import mask_secret, redact_url_secrets
 from app.models.weather import StandardDailyWeather
 from app.worker.fetchers.base import BaseFetcher
 from app.worker.fetchers.registry import FetcherRegistry
@@ -91,12 +92,12 @@ class BaiduFetcher(BaseFetcher):
                     logger.warning(f"[{self.CHANNEL_NAME}] district_id {city_id} 失败: {status} - {msg}")
 
                     if status == 302:
-                        logger.error(f"[{self.CHANNEL_NAME}] Key {ak} 配额耗尽")
+                        logger.error(f"[{self.CHANNEL_NAME}] Key {mask_secret(ak)} 配额耗尽")
                         self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str, until_midnight=True)
                         last_error = RuntimeError(f"Baidu quota exceeded: {msg}")
                         continue
                     if status in (200, 210, 211, 220, 240, 250, 251, 252, 301):
-                        logger.error(f"[{self.CHANNEL_NAME}] Key {ak} 权限/认证错误: {status}")
+                        logger.error(f"[{self.CHANNEL_NAME}] Key {mask_secret(ak)} 权限/认证错误: {status}")
                         self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str, duration=86400)
                         last_error = RuntimeError(f"Baidu auth error {status}: {msg}")
                         continue
@@ -123,7 +124,7 @@ class BaiduFetcher(BaseFetcher):
                 return data
 
             except requests.RequestException as exc:
-                logger.error(f"[{self.CHANNEL_NAME}] 网络请求异常 (Key: {ak}): {exc}")
+                logger.error(f"[{self.CHANNEL_NAME}] 网络请求异常 (Key: {mask_secret(ak)}): {redact_url_secrets(exc)}")
                 last_error = exc
                 if attempt >= self.MAX_KEY_RETRIES:
                     raise exc

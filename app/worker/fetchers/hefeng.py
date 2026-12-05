@@ -2,6 +2,7 @@ from typing import Dict, List
 import requests
 
 from app.core.logger import logger
+from app.core.security import mask_secret, redact_url_secrets
 from app.models.weather import StandardDailyWeather
 from app.worker.fetchers.base import BaseFetcher
 from app.worker.fetchers.registry import FetcherRegistry
@@ -34,7 +35,7 @@ class HeFengFetcher(BaseFetcher):
             try:
                 key_base_url, key = self.parse_key_pair(self.CHANNEL_NAME, key_str)
             except ValueError as exc:
-                logger.error(f"[{self.CHANNEL_NAME}] Key 格式无效: {key_str}")
+                logger.error(f"[{self.CHANNEL_NAME}] Key 格式无效: {mask_secret(key_str)}")
                 self.key_manager.mark_invalid(self.CHANNEL_NAME, key_str)
                 last_error = exc
                 continue
@@ -77,7 +78,7 @@ class HeFengFetcher(BaseFetcher):
 
                 return data
             except requests.exceptions.RequestException as exc:
-                logger.error(f"[{self.CHANNEL_NAME}] 网络请求失败 ({location_id}): {exc}")
+                logger.error(f"[{self.CHANNEL_NAME}] 网络请求失败 ({location_id}): {redact_url_secrets(exc)}")
                 last_error = exc
                 if attempt >= self.MAX_KEY_RETRIES:
                     raise exc

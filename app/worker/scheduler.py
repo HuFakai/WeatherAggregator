@@ -3,8 +3,9 @@ from celery.beat import Scheduler
 from celery.schedules import crontab
 from app.core.db import get_db, get_redis_client
 from app.core.logger import logger
+from app.core.redis_keys import BEAT_RELOAD_FLAG_KEY
 
-RELOAD_FLAG_KEY = "weather:beat:reload_flag"
+RELOAD_FLAG_KEY = BEAT_RELOAD_FLAG_KEY
 
 def parse_cron_expr(cron_expr: str):
     """

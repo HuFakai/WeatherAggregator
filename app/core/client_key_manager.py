@@ -6,7 +6,14 @@ from typing import Dict, List, Optional
 from app.core.config import settings
 from app.core.db import db_manager
 from app.core.logger import logger
-from app.core.security import is_ip_in_allowlist, validate_ip_whitelist_entries
+from app.core.redis_keys import (
+    CLIENT_QPM_TTL_SECONDS,
+    CLIENT_STATS_RETENTION_DAYS,
+    client_cache_key,
+    client_qpm_key,
+    client_usage_key,
+)
+from app.core.security import is_ip_in_allowlist, mask_secret, validate_ip_whitelist_entries
 from app.core.timezone import get_beijing_now, get_beijing_today_str
 from app.models.client_key import ClientKey
 
@@ -18,16 +25,14 @@ class ClientKeyManager:
     """
 
     COLLECTION = "client_keys"
-    STATS_PREFIX = "usage:client"
-    CACHE_PREFIX = "cache:client_key"
-    STATS_RETENTION_DAYS = 7
+    STATS_RETENTION_DAYS = CLIENT_STATS_RETENTION_DAYS
 
     def __init__(self):
         self.db = db_manager.get_db()
         self.redis = db_manager.get_redis()
 
     def _invalidate_key_cache(self, *keys: str) -> None:
-        valid_keys = [f"{self.CACHE_PREFIX}:{k}" for k in keys if k]
+        valid_keys = [client_cache_key(k) for k in keys if k]
         if not valid_keys or self.redis is None:
             return
         try:
@@ -36,7 +41,7 @@ class ClientKeyManager:
             logger.warning(f"清理客户端 Key 缓存失败: {exc}")
 
     def _get_client_key_doc(self, key: str) -> Optional[dict]:
-        cache_key = f"{self.CACHE_PREFIX}:{key}"
+        cache_key = client_cache_key(key)
         if self.redis is not None:
             try:
                 cached = self.redis.get(cache_key)
@@ -74,7 +79,7 @@ class ClientKeyManager:
             created_at=get_beijing_now(),
         )
         self.db[self.COLLECTION].insert_one(client_key.model_dump())
-        logger.info(f"Created new client key: {name} ({key_str})")
+        logger.info(f"Created new client key: {name} ({mask_secret(key_str)})")
         return client_key
 
     def delete_key(self, key: str) -> bool:
@@ -83,19 +88,19 @@ class ClientKeyManager:
         """
         result = self.db[self.COLLECTION].delete_one({"key": key})
         if result.deleted_count > 0:
-            logger.info(f"Deleted client key: {key}")
+            logger.info(f"Deleted client key: {mask_secret(key)}")
             try:
                 today = get_beijing_now()
                 pipe = self.redis.pipeline()
                 for i in range(self.STATS_RETENTION_DAYS + 1):
                     date = today - timedelta(days=i)
                     date_str = date.strftime("%Y-%m-%d")
-                    pipe.delete(f"{self.STATS_PREFIX}:{key}:{date_str}")
-                pipe.delete(f"{self.CACHE_PREFIX}:{key}")
+                    pipe.delete(client_usage_key(key, date_str))
+                pipe.delete(client_cache_key(key))
                 pipe.execute()
-                logger.info(f"Cleaned up Redis stats for client key: {key}")
+                logger.info(f"Cleaned up Redis stats for client key: {mask_secret(key)}")
             except Exception as exc:
-                logger.error(f"Failed to clean up Redis stats for {key}: {exc}")
+                logger.error(f"Failed to clean up Redis stats for {mask_secret(key)}: {exc}")
             return True
         return False
 
@@ -141,7 +146,7 @@ class ClientKeyManager:
                     for i in range(self.STATS_RETENTION_DAYS + 1)
                 ]
                 for d in dates:
-                    old_k = f"{self.STATS_PREFIX}:{key}:{d}"
+                    old_k = client_usage_key(key, d)
                     read_pipe.get(old_k)
                     read_pipe.ttl(old_k)
                 res = read_pipe.execute()
@@ -151,17 +156,17 @@ class ClientKeyManager:
                     val = res[idx * 2]
                     ttl = res[idx * 2 + 1]
                     if val is not None:
-                        new_k = f"{self.STATS_PREFIX}:{new_key}:{d}"
-                        old_k = f"{self.STATS_PREFIX}:{key}:{d}"
+                        new_k = client_usage_key(new_key, d)
+                        old_k = client_usage_key(key, d)
                         exp = ttl if ttl > 0 else 86400 * self.STATS_RETENTION_DAYS
                         write_pipe.setex(new_k, exp, val)
                         write_pipe.delete(old_k)
                 write_pipe.execute()
-                logger.info(f"成功将客户端密钥调用统计从 {key} 迁移至 {new_key}")
+                logger.info(f"成功将客户端密钥调用统计从 {mask_secret(key)} 迁移至 {mask_secret(new_key)}")
             except Exception as exc:
-                logger.error(f"迁移 Redis 统计失败 ({key} -> {new_key}): {exc}")
+                logger.error(f"迁移 Redis 统计失败 ({mask_secret(key)} -> {mask_secret(new_key)}): {exc}")
 
-        logger.info(f"Updated client key: {key} -> {new_key or key} with {data}")
+        logger.info(f"Updated client key: {mask_secret(key)} -> {mask_secret(new_key or key)}")
         return True, ""
 
     def validate_access(self, key: str, ip: str) -> tuple[bool, str]:
@@ -176,22 +181,22 @@ class ClientKeyManager:
 
         if client_key.ip_whitelist_enabled:
             if not is_ip_in_allowlist(ip, client_key.ip_whitelist):
-                logger.warning(f"IP {ip} blocked for key {key}")
+                logger.warning(f"IP {ip} blocked for key {mask_secret(key)}")
                 return False, "IP not allowed"
 
         if client_key.qpm_limit > 0:
             current_minute = int(get_beijing_now().timestamp() // 60)
-            rate_key = f"rate_limit:client:{key}:{current_minute}"
+            rate_key = client_qpm_key(key, current_minute)
 
             pipe = self.redis.pipeline()
             pipe.incr(rate_key)
-            pipe.expire(rate_key, 65)
+            pipe.expire(rate_key, CLIENT_QPM_TTL_SECONDS)
             results = pipe.execute()
             current_count = results[0]
 
             if current_count > client_key.qpm_limit:
                 logger.warning(
-                    f"Rate limit exceeded for key {key} (Limit: {client_key.qpm_limit}, Current: {current_count})"
+                    f"Rate limit exceeded for key {mask_secret(key)} (Limit: {client_key.qpm_limit}, Current: {current_count})"
                 )
                 return False, "Rate limit exceeded"
 
@@ -209,7 +214,7 @@ class ClientKeyManager:
         记录调用次数 (Redis，按北京时间天切分)
         """
         today = get_beijing_today_str()
-        redis_key = f"{self.STATS_PREFIX}:{key}:{today}"
+        redis_key = client_usage_key(key, today)
 
         pipe = self.redis.pipeline()
         pipe.incr(redis_key)
@@ -225,7 +230,7 @@ class ClientKeyManager:
 
         pipe = self.redis.pipeline()
         for date_str in dates:
-            pipe.get(f"{self.STATS_PREFIX}:{key}:{date_str}")
+            pipe.get(client_usage_key(key, date_str))
         values = pipe.execute()
 
         stats: Dict[str, int] = {}

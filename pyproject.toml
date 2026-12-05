@@ -1,0 +1,5 @@
+[project]
+name = "weather-aggregator"
+version = "4.5.0"
+description = "Multi-source weather data aggregation and distribution service"
+requires-python = ">=3.11"

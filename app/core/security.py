@@ -3,13 +3,43 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import secrets
 import time
 from typing import Iterable, Optional, Tuple
 from fastapi import Request
 
 from app.core.config import settings
-from app.core.logger import logger
+from app.core.redis_keys import (
+    admin_login_fail_key,
+    admin_revoked_key,
+    admin_session_key,
+)
+
+
+_URL_SECRET_QUERY_RE = re.compile(
+    r"((?:key|ak|sk|sn|token|appsecret|appid|secret)=)([^&\s'\"]+)",
+    re.IGNORECASE,
+)
+_CAIYUN_PATH_TOKEN_RE = re.compile(r"(/v\d+(?:\.\d+)?/)([^/\s'\"]+)(/[^/\s'\"]+/(?:daily|weather|realtime))")
+
+
+def mask_secret(value: Optional[str]) -> str:
+    """对密钥或敏感凭证进行日志脱敏，避免明文落盘"""
+    if not value:
+        return "***"
+    raw = str(value).strip()
+    if len(raw) <= 6:
+        return "***"
+    return f"{raw[:3]}***{raw[-2:]}"
+
+
+def redact_url_secrets(text: object) -> str:
+    """对文本或异常消息中的 URL 查询/路径密钥段进行脱敏"""
+    s = str(text)
+    s = _URL_SECRET_QUERY_RE.sub(lambda m: f"{m.group(1)}***", s)
+    s = _CAIYUN_PATH_TOKEN_RE.sub(lambda m: f"{m.group(1)}***{m.group(3)}", s)
+    return s
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -130,8 +160,10 @@ def create_admin_token(redis_client=None) -> Tuple[str, int]:
 
     if redis_client is not None:
         try:
-            redis_client.setex(f"admin:session:{jti}", ttl, "1")
+            redis_client.setex(admin_session_key(jti), ttl, "1")
         except Exception as exc:
+            from app.core.logger import logger
+
             logger.warning(f"写入管理员会话至 Redis 失败，降级为无状态验签: {exc}")
 
     return token, ttl
@@ -171,9 +203,11 @@ def verify_admin_token(token: str, redis_client=None) -> Optional[dict]:
     jti = payload.get("jti")
     if redis_client is not None and jti:
         try:
-            if redis_client.exists(f"admin:session:revoked:{jti}"):
+            if redis_client.exists(admin_revoked_key(jti)):
                 return None
         except Exception as exc:
+            from app.core.logger import logger
+
             logger.warning(f"检查管理员会话吊销状态失败: {exc}")
 
     return payload
@@ -195,11 +229,13 @@ def revoke_admin_token(token: str, redis_client=None) -> bool:
 
     try:
         pipe = redis_client.pipeline()
-        pipe.delete(f"admin:session:{jti}")
-        pipe.setex(f"admin:session:revoked:{jti}", remaining, "1")
+        pipe.delete(admin_session_key(jti))
+        pipe.setex(admin_revoked_key(jti), remaining, "1")
         pipe.execute()
         return True
     except Exception as exc:
+        from app.core.logger import logger
+
         logger.warning(f"注销管理员会话失败: {exc}")
         return False
 
@@ -221,7 +257,7 @@ def check_login_rate_limit(redis_client, client_ip: str) -> Tuple[bool, int]:
     """
     if redis_client is None:
         return True, 0
-    key = f"admin:login:fail:{client_ip}"
+    key = admin_login_fail_key(client_ip)
     try:
         raw_count = redis_client.get(key)
         count = int(raw_count) if raw_count else 0
@@ -229,6 +265,8 @@ def check_login_rate_limit(redis_client, client_ip: str) -> Tuple[bool, int]:
             ttl = redis_client.ttl(key)
             return False, max(int(ttl or settings.ADMIN_LOGIN_WINDOW_SECONDS), 1)
     except Exception as exc:
+        from app.core.logger import logger
+
         logger.warning(f"读取登录限流状态失败: {exc}")
     return True, 0
 
@@ -236,13 +274,15 @@ def check_login_rate_limit(redis_client, client_ip: str) -> Tuple[bool, int]:
 def record_login_failure(redis_client, client_ip: str) -> None:
     if redis_client is None:
         return
-    key = f"admin:login:fail:{client_ip}"
+    key = admin_login_fail_key(client_ip)
     try:
         pipe = redis_client.pipeline()
         pipe.incr(key)
         pipe.expire(key, settings.ADMIN_LOGIN_WINDOW_SECONDS)
         pipe.execute()
     except Exception as exc:
+        from app.core.logger import logger
+
         logger.warning(f"记录登录失败次数失败: {exc}")
 
 
@@ -250,6 +290,8 @@ def clear_login_failures(redis_client, client_ip: str) -> None:
     if redis_client is None:
         return
     try:
-        redis_client.delete(f"admin:login:fail:{client_ip}")
+        redis_client.delete(admin_login_fail_key(client_ip))
     except Exception as exc:
+        from app.core.logger import logger
+
         logger.warning(f"清理登录失败计数失败: {exc}")

@@ -6,6 +6,7 @@ from app.celery_app import celery_app
 from app.core.city_manager import CityManager
 from app.core.db import get_db, get_redis_client
 from app.core.logger import logger
+from app.core.redis_keys import TASK_LOCK_TTL_SECONDS, task_lock_key
 from app.services.weather_service import save_weather_data
 from app.worker.fetchers import FetcherRegistry
 
@@ -46,13 +47,13 @@ def update_city_weather(city_identifier: str, channel_name: str):
         logger.error(f"不支持的渠道: {channel_name}")
         return
 
-    task_lock_key = f"weather:task:lock:{channel_name}:{adcode}"
+    lock_key = task_lock_key(channel_name, adcode)
     lock_token = uuid.uuid4().hex
     lock_acquired = False
     try:
-        lock_acquired = bool(redis_client.set(task_lock_key, lock_token, nx=True, ex=60))
+        lock_acquired = bool(redis_client.set(lock_key, lock_token, nx=True, ex=TASK_LOCK_TTL_SECONDS))
     except Exception as exc:
-        logger.warning(f"获取 Celery 防重锁失败 ({task_lock_key}): {exc}")
+        logger.warning(f"获取 Celery 防重锁失败 ({lock_key}): {exc}")
         lock_acquired = True
 
     if not lock_acquired:
@@ -77,9 +78,9 @@ def update_city_weather(city_identifier: str, channel_name: str):
     finally:
         if lock_acquired:
             try:
-                cur = redis_client.get(task_lock_key)
+                cur = redis_client.get(lock_key)
                 if cur and (cur.decode("utf-8") if isinstance(cur, bytes) else cur) == lock_token:
-                    redis_client.delete(task_lock_key)
+                    redis_client.delete(lock_key)
             except Exception:
                 pass
 

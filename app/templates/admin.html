@@ -1104,7 +1104,7 @@
                             <!-- Search Field for Cities -->
                             <div class="play-city-search-row">
                                 <i data-lucide="search" style="width: 14px; height: 14px; color: var(--text-muted); position: absolute; left: 10px;"></i>
-                                <input type="text" id="playgroundCitySearchInput" class="form-input-ctrl" style="padding-left: 30px;" placeholder="🔍 输入城市名或拼音检索，如: 广州, chengdu, beijing..." oninput="filterPlaygroundCities(this.value)">
+                                <input type="text" id="playgroundCitySearchInput" class="form-input-ctrl" style="padding-left: 30px;" placeholder="输入城市名或拼音检索，如: 广州, chengdu, beijing..." oninput="filterPlaygroundCities(this.value)">
                             </div>
 
                             <!-- Filterable City Chips -->
@@ -1208,8 +1208,9 @@
             <div class="form-group-item">
                 <label>API Key 密钥值 (自定义修改)</label>
                 <input type="text" class="form-input-ctrl" id="drawerKeyValue" value="ck_9f83a8b2910bc41" style="font-family: var(--font-mono); color: var(--accent-cyan); font-weight: 600;">
-                <p style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-                    💡 修改后历史统计调用数据将自动平滑迁移至新密钥。
+                <p style="font-size: 11px; color: var(--text-muted); margin-top: 4px; display: flex; align-items: center; gap: 5px;">
+                    <i data-lucide="lightbulb" style="width: 13px; height: 13px; color: var(--accent-amber); flex-shrink: 0;"></i>
+                    <span>修改后历史统计调用数据将自动平滑迁移至新密钥。</span>
                 </p>
             </div>
 

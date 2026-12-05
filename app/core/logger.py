@@ -1,13 +1,27 @@
+import os
+import re
 import sys
 from loguru import logger
 from app.core.config import settings
-import os
+
+_LOG_SECRET_RE = re.compile(
+    r"((?:key|ak|sk|sn|token|appsecret|appid|secret)=)([^&\s'\"]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_log_record(record: dict) -> None:
+    msg = record.get("message")
+    if isinstance(msg, str) and msg:
+        record["message"] = _LOG_SECRET_RE.sub(lambda m: f"{m.group(1)}***", msg)
+
 
 # Ensure logs directory exists
 os.makedirs("logs", exist_ok=True)
 
-# Configure logger
+# Configure logger with global secret redaction patcher
 logger.remove() # Remove default handler
+logger.configure(patcher=_redact_log_record)
 logger.add(
     sys.stderr,
     level=settings.LOG_LEVEL,

@@ -8,6 +8,7 @@ from app.core.city_manager import CityManager
 from app.core.config import settings
 from app.core.db import db_manager
 from app.core.logger import logger
+from app.core.redis_keys import singleflight_lock_key
 from app.core.timezone import get_beijing_date, get_beijing_now, to_beijing_datetime
 from app.worker.fetchers import FetcherRegistry
 
@@ -179,7 +180,7 @@ def fetch_and_aggregate_city(
             "is_cached": True,
         }
 
-    lock_key = f"weather:lock:fetch:{city_id}"
+    lock_key = singleflight_lock_key(city_id)
     lock_token = uuid.uuid4().hex
     lock_acquired = False
 
